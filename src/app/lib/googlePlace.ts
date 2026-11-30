@@ -136,11 +136,29 @@ export function splitVenueAndCitySuffix(text: string): { name: string; city: str
   return { name, city }
 }
 
-/** True when a "venue" string is really just a street line (weak / placeholder name). */
+/**
+ * True for city/state(/zip) locality labels like "Tarrytown, NY 10591" or "Madison, WI".
+ * Mobile Maps shortlinks often use these as q= for a city pin — not a venue name.
+ */
+export function looksLikeCityStateLocality(text: string): boolean {
+  const cleaned = text.replace(/\s+/g, ' ').trim()
+  if (!cleaned || cleaned.length < 4) return false
+  if (/^https?:\/\//i.test(cleaned)) return false
+  if (/^\d/.test(cleaned)) return false
+  // Reject street-style lines ("123 Main St, City, ST").
+  if (/\b(?:St|Street|Ave|Avenue|Blvd|Boulevard|Rd|Road|Dr|Drive|Way|Ct|Court|Ln|Lane|Pl|Place|Ter|Terrace|Pkwy|Parkway|Hwy|Highway)\b/i.test(cleaned)) {
+    return false
+  }
+  // "Tarrytown, NY 10591" / "Tarrytown, NY" / "St. Louis, MO 63101"
+  return /^[A-Za-z][A-Za-z .'-]{0,48},\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?$/.test(cleaned)
+}
+
+/** True when a "venue" string is really just a street/locality line (weak / placeholder name). */
 export function isStreetOnlyVenueName(name: string, address?: string): boolean {
   const cleaned = name.replace(/\s+/g, ' ').trim()
   if (!cleaned) return true
   if (/^\?[\w&=%-]+$/.test(cleaned)) return true // leftover shortlink query, e.g. ?g_st=ic
+  if (looksLikeCityStateLocality(cleaned)) return true
   if (looksLikeStreetAddress(cleaned)) return true
   if (/^\d{1,6}\s+\S+/.test(cleaned) && /\b(?:St|Street|Ave|Avenue|Blvd|Boulevard|Rd|Road|Dr|Drive|Way|Ct|Court|Ln|Lane|Pl|Place)\b/i.test(cleaned)) {
     return true
@@ -307,7 +325,7 @@ function applyNameOrAddress(
     if (!current.address) current.address = split.address
     return
   }
-  if (looksLikeStreetAddress(decoded)) {
+  if (looksLikeStreetAddress(decoded) || looksLikeCityStateLocality(decoded)) {
     if (!current.address) current.address = decoded
     return
   }
@@ -382,8 +400,15 @@ export function parseGoogleMapsUrl(urlText: string): ParsedGoogleMapsUrl {
     placeId = `name:${(name || address).toLowerCase()}`
   }
 
-  // Address-only pins (common mobile Maps share): keep street as weak venue name.
-  if (!name && address) {
+  // Locality-only q= pins ("Tarrytown, NY 10591"): keep as address, never as venue.
+  if (name && looksLikeCityStateLocality(name)) {
+    if (!address) address = name
+    name = ''
+  }
+
+  // Address-only street pins (common mobile Maps share): keep street as weak venue name.
+  // City/state(/zip) locality pins stay nameless so Location gets the city instead.
+  if (!name && address && !looksLikeCityStateLocality(address)) {
     name = streetLineFromAddress(address)
   }
 
@@ -412,6 +437,13 @@ export function normalizeGooglePlaceFields(input: {
     if (!address) address = fromName.address
   }
 
+  // City pin pasted as the "name" (e.g. shortlink q=Tarrytown,+NY+10591).
+  if (looksLikeCityStateLocality(name)) {
+    if (!address) address = name
+    if (!location) location = toGoogleLocationArea(name)
+    name = ''
+  }
+
   if (!address) {
     const fromLocation = splitNameAndAddress(location)
     if (fromLocation) {
@@ -420,8 +452,17 @@ export function normalizeGooglePlaceFields(input: {
     }
   }
 
+  if (looksLikeCityStateLocality(address) && !location) {
+    location = toGoogleLocationArea(address)
+  }
+
   if (!location && address) {
     location = toGoogleLocationArea(address)
+  }
+
+  // Don't keep a locality label in Venue when Location already has the city.
+  if (name && looksLikeCityStateLocality(name)) {
+    name = ''
   }
 
   const locationLocal = (input.locationLocal || '').trim()
@@ -518,12 +559,15 @@ export function parseGoogleShareText(text: string): GoogleShareParse | null {
     if (!looksLikeGoogleMapsUrl(only)) {
       const split = splitNameAndAddress(only)
       if (split) return url ? { ...split, url } : { ...split, url: '' }
-      if (looksLikeStreetAddress(only)) {
+      if (looksLikeStreetAddress(only) || looksLikeCityStateLocality(only)) {
         // With a Maps URL, leave name empty so lookup can fill the real venue
-        // (otherwise we stick the street line in Venue, e.g. "370 8th Ave").
+        // (otherwise we stick the street/locality line in Venue, e.g. "370 8th Ave"
+        // or "Tarrytown, NY 10591").
         return url
           ? { address: only, url }
-          : { address: only, name: streetLineFromAddress(only), url: '' }
+          : looksLikeCityStateLocality(only)
+            ? { address: only, url: '' }
+            : { address: only, name: streetLineFromAddress(only), url: '' }
       }
       if (url) return { name: only, url }
     }
