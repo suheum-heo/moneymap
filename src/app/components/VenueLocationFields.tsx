@@ -186,7 +186,12 @@ export default function VenueLocationFields({
   const applyPlace = useCallback(
     (data: PlaceInfo) => {
       const normalized = normalizeGooglePlaceFields(data)
-      if (normalized.name) onVenueChange(normalized.name)
+      if (normalized.name) {
+        onVenueChange(normalized.name)
+      } else if (normalized.location || normalized.address) {
+        // City/locality pins should not leave a zip label stuck in Venue.
+        onVenueChange('')
+      }
       if (normalized.location) {
         onLocationChange(normalized.location, namesFromPlace({ ...data, ...normalized }, normalized.location))
       }
@@ -254,7 +259,12 @@ export default function VenueLocationFields({
         address: hint?.address || parsed.address,
       })
       const optimisticAddress = optimistic.address
-      if (optimistic.name) onVenueChange(optimistic.name)
+      // Locality/street-only labels belong in Location, not Venue.
+      if (optimistic.name && !isStreetOnlyVenueName(optimistic.name, optimisticAddress)) {
+        onVenueChange(optimistic.name)
+      } else if (!optimistic.name && (optimistic.location || optimisticAddress)) {
+        onVenueChange('')
+      }
       if (optimistic.location) {
         onLocationChange(optimistic.location, namesFromPlace(optimistic, optimistic.location))
       }
@@ -273,8 +283,11 @@ export default function VenueLocationFields({
           }
           return true
         }
+        const resolvedName = data.name || hint?.name || parsed.name || ''
         applyPlace({
-          name: data.name || hint?.name || parsed.name || '',
+          name: isStreetOnlyVenueName(resolvedName, data.address || optimisticAddress)
+            ? ''
+            : resolvedName,
           location: data.location || (optimisticAddress ? toGoogleLocationArea(optimisticAddress) : ''),
           address: data.address || optimisticAddress || '',
           placeId: data.placeId || cacheKey || '',
@@ -286,8 +299,9 @@ export default function VenueLocationFields({
         }
         // Keep optimistic address fill even if the network call fails.
         if (optimisticAddress && id === requestId.current) {
+          const fallbackName = hint?.name || parsed.name || ''
           applyPlace({
-            name: hint?.name || parsed.name || '',
+            name: isStreetOnlyVenueName(fallbackName, optimisticAddress) ? '' : fallbackName,
             location: toGoogleLocationArea(optimisticAddress),
             address: optimisticAddress,
             placeId: cacheKey || '',
