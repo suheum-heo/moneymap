@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Context, getCategoryColor } from '../types'
+import { getContextImportLabel, getImportableContexts } from '../lib/contextTree'
 import { Category } from '../useCategories'
 
 interface Props {
@@ -36,7 +37,7 @@ export default function CategorySettings({
 
   const expCats = categories.filter(c => c.type === 'expense')
   const incCats = categories.filter(c => c.type === 'income')
-  const sourceContexts = contexts.filter(context => context.id !== activeContext?.id)
+  const sourceContexts = getImportableContexts(contexts, activeContext?.id)
 
   const inputCls = "app-input flex-1 py-3 text-sm"
   const normalized = (value: string) => value.trim().toLocaleLowerCase()
@@ -141,14 +142,14 @@ export default function CategorySettings({
 
   return (
     <div className="app-panel p-4 sm:p-5">
-      <div className="app-kicker mb-3">{t('categoriesLabel')}</div>
+      <div className="app-section-title mb-3">{t('categoriesLabel')}</div>
 
       {renderCategoryGroup(expCats, t('expenses'))}
       {renderCategoryGroup(incCats, t('income'))}
 
       {activeContext && sourceContexts.length > 0 && (
         <div className="app-panel-soft mb-3 flex flex-col gap-3 p-4">
-          <div className="app-kicker">{t('importCategories')}</div>
+          <div className="app-section-title">{t('importCategories')}</div>
           <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-2">
             <select
               value={sourceContextId}
@@ -156,7 +157,7 @@ export default function CategorySettings({
               className="app-select min-w-0 w-full px-3 py-2.5 text-sm"
               style={{ fontSize: '16px' }}
             >
-              {sourceContexts.map(context => <option key={context.id} value={context.id}>{context.name}</option>)}
+              {sourceContexts.map(context => <option key={context.id} value={context.id}>{getContextImportLabel(context, contexts)}</option>)}
             </select>
             <button
               onClick={() => {
@@ -173,7 +174,7 @@ export default function CategorySettings({
 
       {/* Add new */}
       <div className="app-panel-soft flex flex-col gap-3 p-4">
-        <div className="app-kicker">{t('addCategory')}</div>
+        <div className="app-section-title">{t('addCategory')}</div>
         {!expCats.some(category => /delivery|배달/i.test(category.name)) && (
           <button
             type="button"

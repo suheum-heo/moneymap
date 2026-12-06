@@ -17,6 +17,12 @@ import type { RecurringItem } from '../useRecurring'
 import EntryEditModal from './EntryEditModal'
 import ChevronDownIcon from './ChevronDownIcon'
 import LocalizedMonthPicker from './LocalizedMonthPicker'
+import { entryBelongsToContext, hasContextChildren, looksLikeTripContext } from '../lib/contextTree'
+import {
+  formatLocationLabelForModeFromSource,
+  getLocationRegionForModeFromSource,
+  type LocationNameMode,
+} from '../lib/locationLabels'
 import { Chart, registerables } from 'chart.js'
 Chart.register(...registerables)
 
@@ -24,10 +30,12 @@ interface Props {
   entries: Entry[]
   items?: RecurringItem[]
   month: string
-  onNavigate: (tab: string, filter?: string, categoryFilter?: string) => void
+  onNavigate: (tab: string, filter?: string, categoryFilter?: string, dateScope?: 'month' | 'year' | 'all') => void
   onUpdate: (entry: Entry) => void
+  onAdd?: (entry: Entry) => Promise<void> | void
   sortOrder: EntrySortOrder
   activeContext?: Context
+  contexts?: Context[]
   convert: (amount: number, from: string, to: string) => number
   getBudget: (context: string, category: string) => number | null
   expenseCategories: string[]
@@ -36,6 +44,8 @@ interface Props {
 
 type PeriodMode = 'all' | 'year' | 'custom'
 const PERIOD_TOTALS_EXPANDED_KEY = 'gagyebu-period-totals-expanded'
+const LOCATION_NAME_MODE_KEY = 'gagyebu-location-name-mode'
+const UNSPECIFIED_PAYMENT_METHOD = '__unspecified__'
 
 function softenColor(hex: string, mix = 0.16, alpha = 0.88) {
   const raw = hex.replace('#', '')
@@ -46,84 +56,11 @@ function softenColor(hex: string, mix = 0.16, alpha = 0.88) {
   return `rgba(${softened[0]}, ${softened[1]}, ${softened[2]}, ${alpha})`
 }
 
-const US_STATE_NAMES: Record<string, string> = {
-  AL: 'Alabama',
-  AK: 'Alaska',
-  AZ: 'Arizona',
-  AR: 'Arkansas',
-  CA: 'California',
-  CO: 'Colorado',
-  CT: 'Connecticut',
-  DE: 'Delaware',
-  FL: 'Florida',
-  GA: 'Georgia',
-  HI: 'Hawaii',
-  ID: 'Idaho',
-  IL: 'Illinois',
-  IN: 'Indiana',
-  IA: 'Iowa',
-  KS: 'Kansas',
-  KY: 'Kentucky',
-  LA: 'Louisiana',
-  ME: 'Maine',
-  MD: 'Maryland',
-  MA: 'Massachusetts',
-  MI: 'Michigan',
-  MN: 'Minnesota',
-  MS: 'Mississippi',
-  MO: 'Missouri',
-  MT: 'Montana',
-  NE: 'Nebraska',
-  NV: 'Nevada',
-  NH: 'New Hampshire',
-  NJ: 'New Jersey',
-  NM: 'New Mexico',
-  NY: 'New York',
-  NC: 'North Carolina',
-  ND: 'North Dakota',
-  OH: 'Ohio',
-  OK: 'Oklahoma',
-  OR: 'Oregon',
-  PA: 'Pennsylvania',
-  RI: 'Rhode Island',
-  SC: 'South Carolina',
-  SD: 'South Dakota',
-  TN: 'Tennessee',
-  TX: 'Texas',
-  UT: 'Utah',
-  VT: 'Vermont',
-  VA: 'Virginia',
-  WA: 'Washington',
-  WV: 'West Virginia',
-  WI: 'Wisconsin',
-  WY: 'Wyoming',
-  DC: 'District of Columbia',
-}
-
-function getLocationRegion(location: string) {
-  const trimmed = location.trim()
-  if (!trimmed) return null
-
-  const commaParts = trimmed.split(',').map(part => part.trim()).filter(Boolean)
-  if (commaParts.length > 1) {
-    const lastPart = commaParts[commaParts.length - 1]
-    const stateCode = lastPart.replace(/[^A-Za-z]/g, '').toUpperCase()
-    return US_STATE_NAMES[stateCode] || lastPart
-  }
-
-  const spaceParts = trimmed.split(/\s+/).filter(Boolean)
-  if (spaceParts.length > 1) {
-    return spaceParts[0]
-  }
-
-  return null
-}
-
 function getEntryMonth(date: string) {
   return date.slice(0, 7)
 }
 
-export default function Overview({ entries, items = [], month, onNavigate, onUpdate, sortOrder, activeContext, convert, getBudget, expenseCategories, incomeCategories }: Props) {
+export default function Overview({ entries, items = [], month, onNavigate, onUpdate, onAdd, sortOrder, activeContext, contexts = [], convert, getBudget, expenseCategories, incomeCategories }: Props) {
   const { t, i18n } = useTranslation()
   const language = i18n.resolvedLanguage || i18n.language
   const catChartRef = useRef<HTMLCanvasElement>(null)
@@ -133,6 +70,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
   const locChartInstance = useRef<Chart | null>(null)
   const regionChartInstance = useRef<Chart | null>(null)
   const [expandedCat, setExpandedCat] = useState<string | null>(null)
+  const [expandedPaymentMethod, setExpandedPaymentMethod] = useState<string | null>(null)
   const [expandedLocation, setExpandedLocation] = useState<string | null>(null)
   const [editEntry, setEditEntry] = useState<Entry | null>(null)
   const [periodMode, setPeriodMode] = useState<PeriodMode>('all')
@@ -143,7 +81,12 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
     if (typeof window === 'undefined') return false
     return localStorage.getItem(PERIOD_TOTALS_EXPANDED_KEY) === 'true'
   })
+  const [locationNameMode, setLocationNameMode] = useState<LocationNameMode>(() => {
+    if (typeof window === 'undefined') return 'app'
+    return localStorage.getItem(LOCATION_NAME_MODE_KEY) === 'local' ? 'local' : 'app'
+  })
   const periodContextRef = useRef<string | undefined>(undefined)
+  const overviewScopeContextRef = useRef<string | undefined>(undefined)
 
   const cur = activeContext?.currency || 'USD'
   const homeCur = activeContext?.homeCurrency || cur
@@ -159,9 +102,16 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
   const tooltipTitle = isDark ? '#f8fafc' : '#0f172a'
   const tooltipBody = isDark ? '#dbe4ef' : '#334155'
 
-  const contextEntries = useMemo(() =>
-    entries.filter(e => e.context === activeContext?.id),
-    [entries, activeContext?.id])
+  const isNestedLedger = looksLikeTripContext(activeContext, contexts || [])
+  const [overviewScope, setOverviewScope] = useState<'month' | 'year' | 'all'>(
+    () => (looksLikeTripContext(activeContext, contexts) ? 'all' : 'month'),
+  )
+
+  // Overview rolls up trip children into spendable parents (e.g. Hidden Money + Japan).
+  const contextEntries = useMemo(() => {
+    if (!activeContext) return []
+    return entries.filter(e => entryBelongsToContext(e, activeContext.id, contexts, true))
+  }, [entries, activeContext, contexts])
 
   const availableMonths = useMemo(() =>
     [...new Set(contextEntries.map(e => getEntryMonth(e.date)).filter(value => /^\d{4}-\d{2}$/.test(value)))].sort(),
@@ -175,6 +125,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
     [availableMonths])
 
   const currentMonthYear = Number(month.slice(0, 4))
+  const selectedYear = month.slice(0, 4)
   const defaultPeriodYear = availableYears.includes(currentMonthYear)
     ? currentMonthYear
     : availableYears[0] || currentMonthYear
@@ -190,6 +141,14 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
   }, [activeContext?.id, defaultPeriodYear, minEntryMonth, maxEntryMonth])
 
   useEffect(() => {
+    const scopeContextId = activeContext?.id
+    if (overviewScopeContextRef.current === scopeContextId) return
+    overviewScopeContextRef.current = scopeContextId
+    // Nested ledgers default to all-time; flat daily ledgers stay on this month.
+    setOverviewScope(looksLikeTripContext(activeContext, contexts) ? 'all' : 'month')
+  }, [activeContext?.id, activeContext, contexts])
+
+  useEffect(() => {
     if (availableYears.length === 0) return
     if (!availableYears.includes(selectedPeriodYear)) setSelectedPeriodYear(defaultPeriodYear)
   }, [availableYears, defaultPeriodYear, selectedPeriodYear])
@@ -198,20 +157,33 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
     localStorage.setItem(PERIOD_TOTALS_EXPANDED_KEY, periodExpanded ? 'true' : 'false')
   }, [periodExpanded])
 
-  const monthEntries = useMemo(() =>
-    entries.filter(e => e.date.startsWith(month) && e.context === activeContext?.id),
-    [entries, month, activeContext])
+  useEffect(() => {
+    localStorage.setItem(LOCATION_NAME_MODE_KEY, locationNameMode)
+  }, [locationNameMode])
+
+  // Main Overview cards/charts follow this scope (month / year / all).
+  const overviewEntries = useMemo(() => {
+    if (overviewScope === 'all') return contextEntries
+    if (overviewScope === 'year') return contextEntries.filter(e => e.date.startsWith(selectedYear))
+    return contextEntries.filter(e => e.date.startsWith(month))
+  }, [contextEntries, overviewScope, month, selectedYear])
+
+  const overviewScopeLabel = overviewScope === 'all'
+    ? t('allTime')
+    : overviewScope === 'year'
+      ? selectedYear
+      : t('thisMonth')
 
   const toLocal = (e: Entry) => convertEntryAmount(e, cur, homeCur, cur, convert)
 
   // Sum in local currency (cur) for display
   const expenses = useMemo(() =>
-    monthEntries.filter(e => e.type === 'expense').reduce((s, e) => s + toLocal(e), 0),
-    [monthEntries, cur, homeCur, convert])
+    overviewEntries.filter(e => e.type === 'expense').reduce((s, e) => s + toLocal(e), 0),
+    [overviewEntries, cur, homeCur, convert])
 
   const income = useMemo(() =>
-    monthEntries.filter(e => e.type === 'income').reduce((s, e) => s + toLocal(e), 0),
-    [monthEntries, cur, homeCur, convert])
+    overviewEntries.filter(e => e.type === 'income').reduce((s, e) => s + toLocal(e), 0),
+    [overviewEntries, cur, homeCur, convert])
 
   const net = income - expenses
 
@@ -261,6 +233,15 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
 
   const periodNetHome = periodIncomeHome - periodExpensesHome
 
+  // Always all entries in this context — independent of the period filter below.
+  const tripExpenses = useMemo(() =>
+    contextEntries.filter(e => e.type === 'expense').reduce((s, e) => s + toLocal(e), 0),
+    [contextEntries, cur, homeCur, convert])
+
+  const tripExpensesHome = useMemo(() =>
+    contextEntries.filter(e => e.type === 'expense').reduce((s, e) => s + toHome(e), 0),
+    [contextEntries, cur, homeCur, convert])
+
   const periodLabel = useMemo(() => {
     if (periodMode === 'all') return t('allTime')
     if (periodMode === 'year') return String(selectedPeriodYear)
@@ -269,12 +250,12 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
   }, [language, periodBounds.end, periodBounds.start, periodMode, selectedPeriodYear, t])
 
   const expensesHome = useMemo(() =>
-    monthEntries.filter(e => e.type === 'expense').reduce((s, e) => s + toHome(e), 0),
-    [monthEntries, showConversion, cur, homeCur, convert])
+    overviewEntries.filter(e => e.type === 'expense').reduce((s, e) => s + toHome(e), 0),
+    [overviewEntries, showConversion, cur, homeCur, convert])
 
   const incomeHome = useMemo(() =>
-    monthEntries.filter(e => e.type === 'income').reduce((s, e) => s + toHome(e), 0),
-    [monthEntries, showConversion, cur, homeCur, convert])
+    overviewEntries.filter(e => e.type === 'income').reduce((s, e) => s + toHome(e), 0),
+    [overviewEntries, showConversion, cur, homeCur, convert])
 
   const netHome = incomeHome - expensesHome
 
@@ -284,8 +265,8 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
   }, [month])
 
   const lastMonthEntries = useMemo(() =>
-    entries.filter(e => e.date.startsWith(lastMonth) && e.context === activeContext?.id),
-    [entries, lastMonth, activeContext])
+    contextEntries.filter(e => e.date.startsWith(lastMonth)),
+    [contextEntries, lastMonth])
 
   const lastMonthExpenses = useMemo(() =>
     lastMonthEntries.filter(e => e.type === 'expense').reduce((s, e) => s + toLocal(e), 0),
@@ -304,52 +285,109 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
 
   const byCategory = useMemo(() => {
     const cats: Record<string, number> = {}
-    monthEntries.filter(e => e.type === 'expense').forEach(e => {
+    overviewEntries.filter(e => e.type === 'expense').forEach(e => {
       cats[e.category] = (cats[e.category] || 0) + toLocal(e)
     })
     return Object.entries(cats).sort((a, b) => b[1] - a[1])
-  }, [monthEntries, cur, homeCur, convert])
+  }, [overviewEntries, cur, homeCur, convert])
+
+  const byPaymentMethod = useMemo(() => {
+    const methods: Record<string, number> = {}
+    const counts: Record<string, number> = {}
+    overviewEntries.filter(e => e.type === 'expense').forEach(e => {
+      const key = e.paymentMethod?.trim() || UNSPECIFIED_PAYMENT_METHOD
+      methods[key] = (methods[key] || 0) + toLocal(e)
+      counts[key] = (counts[key] || 0) + 1
+    })
+    return Object.entries(methods)
+      .sort((a, b) => b[1] - a[1])
+      .map(([key, amount]) => ({
+        key,
+        label: key === UNSPECIFIED_PAYMENT_METHOD ? t('paymentMethodUnspecified') : key,
+        amount,
+        count: counts[key] || 0,
+      }))
+  }, [overviewEntries, cur, homeCur, convert, t])
+
+  const paymentMethodSummary = useMemo(() => {
+    if (byPaymentMethod.length === 0 || expenses <= 0) return ''
+    return byPaymentMethod.slice(0, 3).map(item => {
+      const pct = ((item.amount / expenses) * 100).toFixed(0)
+      return `${item.label} ${pct}%`
+    }).join(' · ')
+  }, [byPaymentMethod, expenses])
 
   const byLocation = useMemo(() => {
     const locs: Record<string, number> = {}
-    monthEntries.filter(e => e.type === 'expense' && e.location?.trim()).forEach(e => {
+    overviewEntries.filter(e => e.type === 'expense' && e.location?.trim()).forEach(e => {
       locs[e.location.trim()] = (locs[e.location.trim()] || 0) + toLocal(e)
     })
     return Object.entries(locs).sort((a, b) => b[1] - a[1])
-  }, [monthEntries, cur, homeCur, convert])
+  }, [overviewEntries, cur, homeCur, convert])
 
   const locationEntryCounts = useMemo(() => {
     const counts: Record<string, number> = {}
-    monthEntries.filter(e => e.type === 'expense' && e.location?.trim()).forEach(e => {
+    overviewEntries.filter(e => e.type === 'expense' && e.location?.trim()).forEach(e => {
       const loc = e.location.trim()
       counts[loc] = (counts[loc] || 0) + 1
     })
     return counts
-  }, [monthEntries])
+  }, [overviewEntries])
+
+  /** First bilingual names seen per canonical location string (for chart labels). */
+  const locationNameLookup = useMemo(() => {
+    const map = new Map<string, { locationLocal?: string; locationEn?: string }>()
+    overviewEntries.forEach(e => {
+      const key = e.location?.trim()
+      if (!key || map.has(key)) return
+      if (e.locationLocal?.trim() || e.locationEn?.trim()) {
+        map.set(key, {
+          ...(e.locationLocal?.trim() ? { locationLocal: e.locationLocal.trim() } : {}),
+          ...(e.locationEn?.trim() ? { locationEn: e.locationEn.trim() } : {}),
+        })
+      }
+    })
+    return map
+  }, [overviewEntries])
+
+  const labelForLocation = (location: string) => {
+    const names = locationNameLookup.get(location.trim())
+    return formatLocationLabelForModeFromSource(
+      { location, locationLocal: names?.locationLocal, locationEn: names?.locationEn },
+      language,
+      locationNameMode,
+    )
+  }
 
   const byLocationRegion = useMemo(() => {
     const regions: Record<string, number> = {}
-    monthEntries.filter(e => e.type === 'expense' && e.location?.trim()).forEach(e => {
-      const region = getLocationRegion(e.location)
+    overviewEntries.filter(e => e.type === 'expense' && e.location?.trim()).forEach(e => {
+      const region = getLocationRegionForModeFromSource(e, language, locationNameMode)
       if (!region) return
       regions[region] = (regions[region] || 0) + toLocal(e)
     })
     return Object.entries(regions).sort((a, b) => b[1] - a[1])
-  }, [monthEntries, cur, homeCur, convert])
+  }, [overviewEntries, cur, homeCur, convert, language, locationNameMode])
 
   const locationEntries = useMemo(() => {
     if (!expandedLocation) return []
     return sortEntriesForDisplay(
-      monthEntries.filter(e => e.type === 'expense' && e.location?.trim() === expandedLocation),
+      overviewEntries.filter(e => e.type === 'expense' && e.location?.trim() === expandedLocation),
       sortOrder,
     )
-  }, [expandedLocation, monthEntries, sortOrder])
+  }, [expandedLocation, overviewEntries, sortOrder])
 
   useEffect(() => {
     if (expandedLocation && !byLocation.some(([loc]) => loc === expandedLocation)) {
       setExpandedLocation(null)
     }
   }, [byLocation, expandedLocation])
+
+  useEffect(() => {
+    if (expandedPaymentMethod && !byPaymentMethod.some(item => item.key === expandedPaymentMethod)) {
+      setExpandedPaymentMethod(null)
+    }
+  }, [byPaymentMethod, expandedPaymentMethod])
 
   useEffect(() => {
     if (!catChartRef.current || byCategory.length === 0) return
@@ -407,7 +445,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
     locChartInstance.current = new Chart(locChartRef.current, {
       type: 'bar',
       data: {
-        labels: byLocation.map(([l]) => l),
+        labels: byLocation.map(([l]) => labelForLocation(l)),
         datasets: [{
           data: byLocation.map(([, v]) => parseFloat(v.toFixed(2))),
           backgroundColor: accentBarColor,
@@ -449,7 +487,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
       }
     })
     return () => { locChartInstance.current?.destroy() }
-  }, [byLocation, chartGridColor, chartTextColor, locationChartTextColor, accentBarColor, cur])
+  }, [byLocation, chartGridColor, chartTextColor, locationChartTextColor, accentBarColor, cur, language, locationNameMode, locationNameLookup])
 
   useEffect(() => {
     if (!regionChartRef.current || byLocationRegion.length === 0) {
@@ -515,6 +553,14 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
     { label: t('net'), value: (periodNet < 0 ? '-' : '') + fmt(periodNet), sub: fmtHome(periodNetHome), color: periodNet < 0 ? 'app-negative' : 'app-accent' },
   ]
 
+  // Nested ledger under a spendable parent (daily list, trip, etc.) — not always a "trip".
+  const hasNestedChildren = Boolean(
+    activeContext && !isNestedLedger && hasContextChildren(activeContext, contexts || []),
+  )
+  const contextLabel = activeContext
+    ? `${activeContext.icon ? `${activeContext.icon} ` : ''}${activeContext.name}`
+    : ''
+
   return (
     <div className="overflow-x-hidden px-4 pb-6">
       <EntryEditModal
@@ -522,11 +568,60 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
         entries={entries}
         items={items}
         activeContext={activeContext}
+        contexts={contexts}
+        convert={convert}
         expenseCategories={expenseCategories}
         incomeCategories={incomeCategories}
+        sortOrder={sortOrder}
         onClose={() => setEditEntry(null)}
         onUpdate={onUpdate}
+        onAdd={onAdd}
       />
+
+      {isNestedLedger && (
+        <button
+          type="button"
+          onClick={() => onNavigate('entries', 'expense', undefined, 'all')}
+          className="app-panel mb-3 flex w-full items-end justify-between gap-4 p-5 text-left transition-transform hover:-translate-y-0.5"
+        >
+          <div className="min-w-0">
+            <div className="app-kicker mb-2">{t('totalSpent')}</div>
+            <div className="truncate text-sm font-medium text-slate-700 dark:text-zinc-200">{contextLabel}</div>
+            <div className="mt-1 text-xs text-slate-400">{t('viewAllEntries')}</div>
+          </div>
+          <div className="flex-shrink-0 text-right">
+            <div className="whitespace-nowrap text-[1.72rem] font-semibold tracking-tight app-negative sm:text-[1.9rem]">
+              {fmt(tripExpenses)}
+            </div>
+            {fmtHome(tripExpensesHome) && (
+              <div className="mt-1 text-sm text-slate-400">{fmtHome(tripExpensesHome)}</div>
+            )}
+          </div>
+        </button>
+      )}
+
+      {hasNestedChildren && (
+        <p className="mb-3 text-xs text-slate-400">{t('includesNestedSpend')}</p>
+      )}
+
+      <div className="mb-3 inline-flex max-w-full flex-wrap rounded-full border border-slate-200/80 bg-slate-50/90 p-1 dark:border-white/10 dark:bg-slate-900/80">
+        {([
+          ['month', t('thisMonth')],
+          ['year', t('year')],
+          ['all', t('allTime')],
+        ] as const).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            onClick={() => setOverviewScope(value)}
+            className={`rounded-full px-3 py-1.5 text-xs font-medium transition-all ${overviewScope === value
+              ? 'bg-white text-slate-900 shadow-[0_8px_18px_-14px_rgba(15,23,42,0.26)] dark:bg-slate-950 dark:text-zinc-100'
+              : 'text-slate-400 hover:text-slate-700 dark:text-slate-500 dark:hover:text-zinc-200'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
       <div className="grid gap-3 sm:grid-cols-3">
         {[
@@ -536,11 +631,12 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
         ].map(m => (
           <button
             key={m.label}
-            onClick={() => onNavigate('entries', m.filter)}
+            onClick={() => onNavigate('entries', m.filter, undefined, overviewScope)}
             className="app-panel flex flex-col items-start gap-2.5 p-5 text-left transition-transform hover:-translate-y-0.5"
           >
             <span className="app-kicker">{m.label}</span>
             <span className={`whitespace-nowrap text-[1.58rem] font-semibold tracking-tight sm:text-[1.72rem] xl:text-[1.82rem] ${m.color}`}>{m.value}</span>
+            <span className="text-xs text-slate-400">{overviewScopeLabel}</span>
             {m.sub && <span className="text-sm text-slate-400">{m.sub}</span>}
           </button>
         ))}
@@ -554,9 +650,11 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
           aria-expanded={periodExpanded}
         >
           <div className="min-w-0 flex-1">
-            <div className="app-kicker mb-2">{t('periodTotals')}</div>
+            <div className="app-kicker mb-2">{isNestedLedger ? t('allTimeTotal') : t('periodTotals')}</div>
             <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-end sm:gap-3">
-              <h3 className="truncate text-lg font-semibold text-slate-900 dark:text-zinc-50">{periodLabel}</h3>
+              <h3 className="truncate text-lg font-semibold text-slate-900 dark:text-zinc-50">
+                {isNestedLedger && periodMode === 'all' ? t('totalSpent') : periodLabel}
+              </h3>
               <span className="text-xs text-slate-400">{t('entriesInPeriod', { count: periodEntries.length })}</span>
             </div>
           </div>
@@ -653,7 +751,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
         )}
       </div>
 
-      {lastMonthExpenses > 0 && (
+      {overviewScope === 'month' && lastMonthExpenses > 0 && (
         <div className="app-panel mt-4 px-4 py-4 sm:px-5">
           <div className="app-kicker mb-3">{t('vsLastMonth')}</div>
           <div className="flex flex-col gap-2">
@@ -675,11 +773,11 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
         </div>
       )}
 
-      {monthEntries.length === 0 && (
+      {overviewEntries.length === 0 && (
         <div className="app-panel mt-5 py-12 text-center text-sm text-slate-400">{t('noEntries')}</div>
       )}
 
-      {monthEntries.length > 0 && (
+      {overviewEntries.length > 0 && (
         <div className="mt-5 grid gap-3 xl:grid-cols-[minmax(0,1.25fr)_minmax(300px,0.95fr)]">
           <div className="app-panel p-4 sm:p-5">
             <div className="mb-4 flex items-center justify-between gap-3">
@@ -694,14 +792,17 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
               {byCategory.map(([cat, amt]) => {
                 const pct = expenses > 0 ? ((amt / expenses) * 100).toFixed(1) : '0'
                 const col = getCategoryColor(cat, 'expense')
-                const budget = activeContext ? getBudget(activeContext.id, cat) : null
+                // Monthly budgets only make sense against this-month spend.
+                const budget = overviewScope === 'month' && activeContext
+                  ? getBudget(activeContext.id, cat)
+                  : null
                 const budgetPct = budget ? (amt / budget) * 100 : null
                 const isWarning = budgetPct !== null && budgetPct >= 80 && budgetPct < 100
                 const isDanger = budgetPct !== null && budgetPct >= 100
                 const isExpanded = expandedCat === cat
                 const catEntriesForCat = isExpanded
                   ? sortEntriesForDisplay(
-                    monthEntries.filter(e => e.type === 'expense' && e.category === cat),
+                    overviewEntries.filter(e => e.type === 'expense' && e.category === cat),
                     sortOrder,
                   )
                   : []
@@ -742,6 +843,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                         <div className="space-y-2">
                           {catEntriesForCat.map(e => {
                             const entryCurrency = getEntryCurrency(e, cur, homeCur)
+                            const localAmount = toLocal(e)
                             return (
                               <button
                                 key={e.id}
@@ -752,13 +854,18 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                                 <div className="w-12 flex-shrink-0 text-xs text-slate-400">{formatEntryDate(e.date, language)}</div>
                                 <div className="min-w-0 flex-1">
                                   <div className="truncate text-sm font-medium text-slate-800 dark:text-zinc-100">{e.summary}</div>
-                                  {e.venue && <div className="truncate text-xs text-slate-400">{e.venue}{e.location ? ` · ${e.location}` : ''}</div>}
+                                  {e.venue && <div className="truncate text-xs text-slate-400">{e.venue}{e.location ? ` · ${formatLocationLabelForModeFromSource(e, language, locationNameMode)}` : ''}</div>}
                                   {e.paymentMethod && <div className="truncate text-xs text-slate-400">{e.paymentMethod}</div>}
                                 </div>
                                 <div className="min-w-0 flex-shrink-0 text-right">
                                   <div className="text-sm font-semibold" style={{ color: col }}>
-                                    -{formatAmount(e.amount, entryCurrency)}
+                                    -{formatAmount(localAmount, cur)}
                                   </div>
+                                  {entryCurrency !== cur && (
+                                    <div className="text-xs text-slate-400">
+                                      {formatAmount(e.amount, entryCurrency)}
+                                    </div>
+                                  )}
                                 </div>
                               </button>
                             )
@@ -769,7 +876,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                             {t('entryCount', { count: catEntriesForCat.length })} · {t('total')} {formatAmount(amt, cur)}
                           </div>
                           <button
-                            onClick={() => onNavigate('entries', 'expense', cat)}
+                            onClick={() => onNavigate('entries', 'expense', cat, overviewScope)}
                             className="flex-shrink-0 text-[11px] font-medium uppercase tracking-[0.12em] text-[#5b8ef0] transition-colors hover:text-[#255fcb] dark:text-sky-300 dark:hover:text-sky-200"
                           >
                             {t('viewAllInEntries')}
@@ -797,12 +904,140 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
         </div>
       )}
 
+      {byPaymentMethod.length > 0 && (
+        <div className="app-panel mt-5 p-4 sm:p-5">
+          <div className="mb-4 flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="app-kicker mb-2">{t('byPaymentMethod')}</div>
+              <h3 className="text-lg font-semibold text-slate-900 dark:text-zinc-50">{t('paymentMethodBreakdown')}</h3>
+              {paymentMethodSummary && (
+                <p className="mt-2 truncate text-sm text-slate-500 dark:text-zinc-400">{paymentMethodSummary}</p>
+              )}
+            </div>
+            <div className="flex-shrink-0 text-right text-xs text-slate-400">
+              {t('paymentMethodCount', { count: byPaymentMethod.length })}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2">
+            {byPaymentMethod.map((item, index) => {
+              const pctValue = expenses > 0 ? (item.amount / expenses) * 100 : 0
+              const pct = pctValue.toFixed(1)
+              const isExpanded = expandedPaymentMethod === item.key
+              const methodEntries = isExpanded
+                ? sortEntriesForDisplay(
+                  overviewEntries.filter(e =>
+                    e.type === 'expense'
+                    && ((e.paymentMethod?.trim() || UNSPECIFIED_PAYMENT_METHOD) === item.key),
+                  ),
+                  sortOrder,
+                )
+                : []
+              const barColor = softenColor(
+                ['#5b8ef0', '#14b8a6', '#e7ae4b', '#d97784', '#8b7cf6', '#64748b'][index % 6],
+                isDark ? 0.08 : 0.12,
+                isDark ? 0.82 : 0.92,
+              )
+
+              return (
+                <div key={item.key} className="min-w-0 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedPaymentMethod(isExpanded ? null : item.key)}
+                    className="app-list-row w-full min-w-0 text-left transition-transform sm:hover:-translate-y-0.5"
+                  >
+                    <div className="flex min-w-0 items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-medium text-slate-800 dark:text-zinc-100">{item.label}</div>
+                        <div className="mt-1 text-xs text-slate-400">
+                          {pct}% · {t('entryCount', { count: item.count })}
+                        </div>
+                      </div>
+                      <div className="flex-shrink-0 text-right">
+                        <div className="text-sm font-semibold text-slate-900 dark:text-zinc-50">{formatAmount(item.amount, cur)}</div>
+                        <div className="mt-2 text-xs text-slate-400">{isExpanded ? '▲' : '▼'}</div>
+                      </div>
+                    </div>
+                    <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-200/80 dark:bg-white/10">
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{ width: `${Math.min(pctValue, 100)}%`, background: barColor }}
+                      />
+                    </div>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="min-w-0 overflow-hidden rounded-[22px] border border-slate-200/75 bg-slate-50/75 px-3 py-3 dark:border-white/10 dark:bg-slate-950/50">
+                      <div className="space-y-2">
+                        {methodEntries.map(e => {
+                          const entryCurrency = getEntryCurrency(e, cur, homeCur)
+                          const localAmount = toLocal(e)
+                          const col = getCategoryColor(e.category, e.type)
+                          return (
+                            <button
+                              key={e.id}
+                              type="button"
+                              onClick={() => setEditEntry(e)}
+                              className="app-list-row flex w-full min-w-0 cursor-pointer items-center gap-3 !rounded-[20px] !px-3 !py-3 text-left transition-colors hover:border-slate-300/85 hover:bg-white/92 dark:hover:border-white/15 dark:hover:bg-slate-900/80"
+                            >
+                              <div className="h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: col }} />
+                              <div className="w-12 flex-shrink-0 text-xs text-slate-400">{formatEntryDate(e.date, language)}</div>
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-sm font-medium text-slate-800 dark:text-zinc-100">{e.summary}</div>
+                                {e.venue && <div className="truncate text-xs text-slate-400">{e.venue}{e.location ? ` · ${formatLocationLabelForModeFromSource(e, language, locationNameMode)}` : ''}</div>}
+                                <div className="truncate text-xs text-slate-400">{e.category}</div>
+                              </div>
+                              <div className="min-w-0 flex-shrink-0 text-right">
+                                <div className="text-sm font-semibold" style={{ color: col }}>
+                                  -{formatAmount(localAmount, cur)}
+                                </div>
+                                {entryCurrency !== cur && (
+                                  <div className="text-xs text-slate-400">
+                                    {formatAmount(e.amount, entryCurrency)}
+                                  </div>
+                                )}
+                              </div>
+                            </button>
+                          )
+                        })}
+                      </div>
+                      <div className="px-2 pt-3 text-xs text-slate-400">
+                        {t('entryCount', { count: methodEntries.length })} · {t('total')} {formatAmount(item.amount, cur)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
       {byLocation.length > 0 && (
         <div className="mt-3 grid min-w-0 gap-3 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
           <div className="app-panel min-w-0 overflow-hidden p-4 sm:p-5">
-            <div className="mb-4">
-              <div className="app-kicker mb-2">{t('location')}</div>
-              <h3 className="text-lg font-semibold text-zinc-900 dark:text-zinc-50">{t('locationBreakdown')}</h3>
+            <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+              <div className="min-w-0">
+                <div className="app-kicker mb-2">{t('location')}</div>
+                <h3 className="text-lg font-semibold text-zinc-900 dark:text-zinc-50">{t('locationBreakdown')}</h3>
+              </div>
+              <div className="inline-flex rounded-full border border-slate-200/80 bg-slate-50/90 p-1 dark:border-white/10 dark:bg-slate-900/80">
+                {([
+                  ['local', t('locationNamesLocal')],
+                  ['app', t('locationNamesApp')],
+                ] as const).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => setLocationNameMode(value)}
+                    className={`rounded-full px-3 py-1.5 text-xs font-medium transition-all ${locationNameMode === value
+                      ? 'bg-white text-slate-900 shadow-[0_8px_18px_-14px_rgba(15,23,42,0.26)] dark:bg-slate-950 dark:text-zinc-100'
+                      : 'text-slate-400 hover:text-slate-700 dark:text-slate-500 dark:hover:text-zinc-200'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {byLocationRegion.length > 0 && (
@@ -867,6 +1102,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
               {byLocation.map(([loc, amt]) => {
                 const pct = expenses > 0 ? ((amt / expenses) * 100).toFixed(1) : '0'
                 const isExpanded = expandedLocation === loc
+                const locationLabel = labelForLocation(loc)
                 return (
                   <div key={loc} className="min-w-0 space-y-2">
                     <button
@@ -875,7 +1111,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                     >
                       <div className="mb-2 flex min-w-0 items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-sm font-medium text-slate-800 dark:text-zinc-100">{loc}</div>
+                          <div className="truncate text-sm font-medium text-slate-800 dark:text-zinc-100">{locationLabel}</div>
                           <div className="mt-1 text-xs text-slate-400">{pct}%</div>
                         </div>
                         <div className="flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-slate-200/75 bg-slate-50/80 px-2 py-1 text-[11px] font-medium text-slate-500 transition-colors dark:border-white/10 dark:bg-white/5 dark:text-slate-400">
@@ -893,7 +1129,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                       <div className="min-w-0 overflow-hidden rounded-[20px] border border-[#d7e4fb] bg-slate-50/90 px-3 py-3 shadow-[0_12px_22px_-24px_rgba(49,130,246,0.35)] sm:ml-3 dark:border-sky-400/15 dark:bg-slate-950/55">
                         <div className="mb-3 flex min-w-0 items-center justify-between gap-3">
                           <div className="min-w-0">
-                            <div className="app-kicker mb-1 truncate">{loc}</div>
+                            <div className="app-kicker mb-1 truncate">{locationLabel}</div>
                             <div className="truncate text-sm font-medium text-slate-800 dark:text-zinc-100">
                               {t('entryCount', { count: locationEntries.length })}
                             </div>
@@ -912,6 +1148,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                           <div className="max-h-[400px] min-w-0 space-y-2 overflow-y-auto pr-1">
                             {locationEntries.map(e => {
                               const entryCurrency = getEntryCurrency(e, cur, homeCur)
+                              const localAmount = toLocal(e)
                               const col = getCategoryColor(e.category, e.type)
                               return (
                                 <button
@@ -927,7 +1164,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
                                           <span>{formatEntryDate(e.date, language)}</span>
                                           <span aria-hidden="true">·</span>
-                                          <span className="truncate">{e.location}</span>
+                                          <span className="truncate">{formatLocationLabelForModeFromSource(e, language, locationNameMode)}</span>
                                           {e.venue ? (
                                             <>
                                               <span aria-hidden="true">·</span>
@@ -938,8 +1175,15 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                                         {e.paymentMethod && <div className="mt-1 truncate text-xs text-slate-400">{e.paymentMethod}</div>}
                                         {e.remarks && <div className="mt-1 truncate text-xs text-slate-400">{e.remarks}</div>}
                                       </div>
-                                      <div className="flex-shrink-0 whitespace-nowrap text-sm font-semibold" style={{ color: col }}>
-                                        {e.type === 'income' ? '+' : '-'}{formatAmount(e.amount, entryCurrency)}
+                                      <div className="flex-shrink-0 text-right">
+                                        <div className="whitespace-nowrap text-sm font-semibold" style={{ color: col }}>
+                                          {e.type === 'income' ? '+' : '-'}{formatAmount(localAmount, cur)}
+                                        </div>
+                                        {entryCurrency !== cur && (
+                                          <div className="text-xs text-slate-400">
+                                            {formatAmount(e.amount, entryCurrency)}
+                                          </div>
+                                        )}
                                       </div>
                                     </div>
                                     <div className="mt-2">

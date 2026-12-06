@@ -3,6 +3,16 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { Context, normalizeCurrencyCode } from './types'
 import { supabase } from './lib/supabase'
 import { useUserId } from './UserContext'
+import {
+  flattenContextTreeIds,
+  buildContextTree,
+  getContextChildren,
+  canHoldEntries,
+  orderContextsDepthFirst,
+  resolveActiveLeafContext,
+  applyContextMove,
+  ContextMoveTarget,
+} from './lib/contextTree'
 
 export interface ExchangeRate { from: string; to: string; rate: number }
 export type RateSource = 'market' | 'visa' | 'mastercard'
@@ -26,6 +36,10 @@ const FALLBACK_RATES: ExchangeRate[] = [
 
 const CURRENCIES_TO_FETCH = ['USD', 'KRW', 'EUR', 'GBP', 'JPY', 'CNY', 'CAD', 'AUD', 'SGD', 'HKD', 'THB', 'VND', 'MXN', 'BRL', 'INR']
 const CONTEXT_ORDER_KEY_PREFIX = 'gagyebu-context-order'
+const CONTEXT_META_KEY_PREFIX = 'gagyebu-context-meta'
+/** Cross-device fallback while contexts.parent_id / is_group / icon are missing in DB. */
+const AUTH_CONTEXT_META_KEY = 'moneymap_context_meta'
+const AUTH_CONTEXT_ORDER_KEY = 'moneymap_context_order'
 const RATE_SOURCE_KEY = 'gagyebu-rate-source'
 const CARD_FEE_KEY = 'gagyebu-card-fee-pct'
 const RATES_KEY_PREFIX = 'gagyebu-rates'
@@ -122,28 +136,15 @@ function writeStoredContextOrder(userId: string, ids: string[]) {
 }
 
 function orderContexts(contexts: Context[], storedOrder: string[] = []): Context[] {
-  const storedRanks = new Map(storedOrder.map((id, index) => [id, index]))
-  const hasServerOrder = contexts.some(context => context.sortOrder != null)
-  return contexts
-    .map((context, index) => ({ context, index }))
-    .sort((a, b) => {
-      const aSort = a.context.sortOrder
-      const bSort = b.context.sortOrder
-      if (hasServerOrder) {
-        if (aSort != null && bSort != null && aSort !== bSort) return aSort - bSort
-        if (aSort != null) return -1
-        if (bSort != null) return 1
-      }
+  return orderContextsDepthFirst(contexts, storedOrder)
+}
 
-      const aStored = storedRanks.get(a.context.id)
-      const bStored = storedRanks.get(b.context.id)
-      if (aStored != null && bStored != null && aStored !== bStored) return aStored - bStored
-      if (aStored != null) return -1
-      if (bStored != null) return 1
-
-      return a.index - b.index
-    })
-    .map(({ context }) => context)
+function isMissingContextSortOrderColumn(error: { code?: string; message?: string; details?: string } | null) {
+  if (!error) return false
+  const message = `${error.message || ''} ${error.details || ''}`.toLowerCase()
+  return message.includes('contexts.sort_order')
+    || message.includes('column contexts.sort_order')
+    || message.includes("'sort_order' column")
 }
 
 function mergeOrderedContextIds(contexts: Context[], orderedIds: string[]) {
@@ -162,18 +163,227 @@ function mergeOrderedContextIds(contexts: Context[], orderedIds: string[]) {
   return nextIds
 }
 
-function isMissingContextSortOrderColumn(error: { code?: string; message?: string; details?: string } | null) {
+function getContextMetaKey(userId: string) {
+  return `${CONTEXT_META_KEY_PREFIX}:${userId}`
+}
+
+type ContextMeta = {
+  parentId?: string
+  isGroup?: boolean
+  icon?: string
+}
+
+function normalizeContextMeta(value: unknown): Record<string, ContextMeta> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const next: Record<string, ContextMeta> = {}
+  for (const [id, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!id || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const record = entry as Record<string, unknown>
+    const meta: ContextMeta = {}
+    if (typeof record.parentId === 'string' && record.parentId) meta.parentId = record.parentId
+    if (typeof record.isGroup === 'boolean') meta.isGroup = record.isGroup
+    if (typeof record.icon === 'string' && record.icon) meta.icon = record.icon
+    if (meta.parentId || meta.isGroup || meta.icon) next[id] = meta
+  }
+  return next
+}
+
+function normalizeContextOrder(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && !!id) : []
+}
+
+function readStoredContextMeta(userId: string): Record<string, ContextMeta> {
+  try {
+    const raw = localStorage.getItem(getContextMetaKey(userId))
+    return normalizeContextMeta(raw ? JSON.parse(raw) : {})
+  } catch {
+    return {}
+  }
+}
+
+function writeStoredContextMeta(userId: string, meta: Record<string, ContextMeta>) {
+  try {
+    localStorage.setItem(getContextMetaKey(userId), JSON.stringify(meta))
+  } catch {}
+}
+
+function mergeContextMeta(
+  primary: Record<string, ContextMeta>,
+  secondary: Record<string, ContextMeta>,
+): Record<string, ContextMeta> {
+  const ids = new Set([...Object.keys(primary), ...Object.keys(secondary)])
+  const merged: Record<string, ContextMeta> = {}
+  ids.forEach(id => {
+    const a = primary[id] || {}
+    const b = secondary[id] || {}
+    const next: ContextMeta = {
+      parentId: a.parentId || b.parentId,
+      isGroup: a.isGroup ?? b.isGroup,
+      icon: a.icon || b.icon,
+    }
+    if (next.parentId || next.isGroup || next.icon) merged[id] = next
+  })
+  return merged
+}
+
+function contextMetaEquals(a: Record<string, ContextMeta>, b: Record<string, ContextMeta>) {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+function contextOrderEquals(a: string[], b: string[]) {
+  return a.length === b.length && a.every((id, index) => id === b[index])
+}
+
+async function readAuthContextHierarchy(): Promise<{
+  meta: Record<string, ContextMeta>
+  order: string[]
+}> {
+  try {
+    const { data } = await supabase.auth.getUser()
+    const userMeta = data.user?.user_metadata || {}
+    return {
+      meta: normalizeContextMeta(userMeta[AUTH_CONTEXT_META_KEY]),
+      order: normalizeContextOrder(userMeta[AUTH_CONTEXT_ORDER_KEY]),
+    }
+  } catch {
+    return { meta: {}, order: [] }
+  }
+}
+
+let authHierarchySyncTimer: ReturnType<typeof setTimeout> | null = null
+let authHierarchySyncPending: { meta: Record<string, ContextMeta>; order: string[] } | null = null
+
+async function flushAuthContextHierarchySync() {
+  const pending = authHierarchySyncPending
+  authHierarchySyncPending = null
+  if (!pending) return
+  try {
+    await supabase.auth.updateUser({
+      data: {
+        [AUTH_CONTEXT_META_KEY]: pending.meta,
+        [AUTH_CONTEXT_ORDER_KEY]: pending.order,
+      },
+    })
+  } catch (error) {
+    console.error('Failed to sync context hierarchy to account', error)
+  }
+}
+
+function scheduleAuthContextHierarchySync(meta: Record<string, ContextMeta>, order: string[]) {
+  authHierarchySyncPending = { meta, order }
+  if (authHierarchySyncTimer) clearTimeout(authHierarchySyncTimer)
+  authHierarchySyncTimer = setTimeout(() => {
+    authHierarchySyncTimer = null
+    void flushAuthContextHierarchySync()
+  }, 400)
+}
+
+function persistLocalContextHierarchy(
+  userId: string,
+  meta: Record<string, ContextMeta>,
+  order: string[],
+  options?: { syncAuth?: boolean },
+) {
+  writeStoredContextMeta(userId, meta)
+  writeStoredContextOrder(userId, order)
+  if (options?.syncAuth !== false) scheduleAuthContextHierarchySync(meta, order)
+}
+
+function mapContextRow(
+  row: {
+    id: string
+    name: string
+    currency?: string | null
+    home_currency?: string | null
+    start_date: string
+    sort_order?: number | null
+    parent_id?: string | null
+    is_group?: boolean | null
+    icon?: string | null
+  },
+  meta: Record<string, ContextMeta>,
+): Context {
+  const storedMeta = meta[row.id] || {}
+  return {
+    id: row.id,
+    name: row.name,
+    currency: normalizeCurrencyCode(row.currency || 'USD'),
+    homeCurrency: normalizeCurrencyCode(row.home_currency || row.currency || 'USD'),
+    startDate: row.start_date,
+    sortOrder: typeof row.sort_order === 'number' ? row.sort_order : undefined,
+    parentId: row.parent_id || storedMeta.parentId || undefined,
+    isGroup: row.is_group ?? storedMeta.isGroup ?? undefined,
+    icon: row.icon || storedMeta.icon || undefined,
+  }
+}
+
+function persistContextMeta(userId: string, context: Context, meta: Record<string, ContextMeta>) {
+  const nextMeta = { ...meta }
+  if (context.parentId || context.isGroup || context.icon) {
+    nextMeta[context.id] = {
+      parentId: context.parentId,
+      isGroup: context.isGroup,
+      icon: context.icon,
+    }
+  } else {
+    delete nextMeta[context.id]
+  }
+  persistLocalContextHierarchy(userId, nextMeta, readStoredContextOrder(userId))
+  return nextMeta
+}
+
+function isMissingContextHierarchyColumn(error: { code?: string; message?: string; details?: string; hint?: string } | null) {
   if (!error) return false
-  const message = `${error.message || ''} ${error.details || ''}`.toLowerCase()
-  return message.includes('contexts.sort_order')
-    || message.includes('column contexts.sort_order')
-    || message.includes("'sort_order' column")
+  const message = `${error.code || ''} ${error.message || ''} ${error.details || ''} ${error.hint || ''}`.toLowerCase()
+  return message.includes('parent_id')
+    || message.includes('is_group')
+    || message.includes('icon')
+    || message.includes('pgrst204')
+}
+
+function buildContextCorePayload(ctx: Context) {
+  return {
+    name: ctx.name,
+    currency: ctx.currency,
+    home_currency: ctx.homeCurrency,
+    start_date: ctx.startDate,
+  }
+}
+
+function buildContextFullPayload(ctx: Context) {
+  return {
+    ...buildContextCorePayload(ctx),
+    parent_id: ctx.parentId || null,
+    is_group: Boolean(ctx.isGroup),
+    icon: ctx.icon || null,
+  }
+}
+
+async function persistContextRow(userId: string, ctx: Context) {
+  const { error } = await supabase.from('contexts')
+    .update(buildContextFullPayload(ctx))
+    .eq('id', ctx.id)
+    .eq('user_id', userId)
+
+  if (!error) return { usedHierarchyColumns: true as const }
+
+  if (isMissingContextHierarchyColumn(error)) {
+    const retry = await supabase.from('contexts')
+      .update(buildContextCorePayload(ctx))
+      .eq('id', ctx.id)
+      .eq('user_id', userId)
+    if (retry.error) throw retry.error
+    return { usedHierarchyColumns: false as const }
+  }
+
+  throw error
 }
 
 export function useSettings() {
   const userId = useUserId()
   const [contexts, setContexts] = useState<Context[]>([])
   const contextsRef = useRef<Context[]>([])
+  const contextMetaRef = useRef<Record<string, ContextMeta>>({})
   const [activeContextId, setActiveContextId] = useState<string>('')
   const [rates, setRates] = useState<ExchangeRate[]>(FALLBACK_RATES)
   const [loaded, setLoaded] = useState(false)
@@ -188,7 +398,29 @@ export function useSettings() {
   }, [contexts])
 
   useEffect(() => {
+    const onHide = () => {
+      if (authHierarchySyncTimer) {
+        clearTimeout(authHierarchySyncTimer)
+        authHierarchySyncTimer = null
+      }
+      void flushAuthContextHierarchySync()
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') onHide()
+    }
+    window.addEventListener('pagehide', onHide)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('pagehide', onHide)
+      document.removeEventListener('visibilitychange', onVisibility)
+      onHide()
+    }
+  }, [])
+
+  useEffect(() => {
     if (!userId) { setLoaded(true); return }
+
+    let cancelled = false
 
     try {
       const a = localStorage.getItem('gagyebu-active-context')
@@ -199,22 +431,43 @@ export function useSettings() {
       setCardFeePctState(storedCardFeePct)
     } catch {}
 
-    supabase.from('contexts').select('*').eq('user_id', userId)
-      .then(({ data }) => {
-        if (data && data.length > 0) {
-          const ctxs = orderContexts(data.map(r => ({
-            id: r.id, name: r.name, currency: normalizeCurrencyCode(r.currency || 'USD'),
-            homeCurrency: normalizeCurrencyCode(r.home_currency || r.currency || 'USD'), startDate: r.start_date,
-            sortOrder: typeof r.sort_order === 'number' ? r.sort_order : undefined,
-          })), readStoredContextOrder(userId))
-          setContexts(ctxs)
-          contextsRef.current = ctxs
-          writeStoredContextOrder(userId, ctxs.map(context => context.id))
-          setActiveContextId(prev => prev || ctxs[0]?.id || '')
-        }
-        setLoaded(true)
-      })
+    ;(async () => {
+      const [{ data }, authHierarchy] = await Promise.all([
+        supabase.from('contexts').select('*').eq('user_id', userId),
+        readAuthContextHierarchy(),
+      ])
+      if (cancelled) return
 
+      if (data && data.length > 0) {
+        const localMeta = readStoredContextMeta(userId)
+        const localOrder = readStoredContextOrder(userId)
+        const meta = mergeContextMeta(authHierarchy.meta, localMeta)
+        const order = authHierarchy.order.length > 0 ? authHierarchy.order : localOrder
+        contextMetaRef.current = meta
+
+        const ctxs = orderContexts(data.map(r => mapContextRow(r, meta)), order)
+        setContexts(ctxs)
+        contextsRef.current = ctxs
+        const nextOrder = ctxs.map(context => context.id)
+        persistLocalContextHierarchy(userId, meta, nextOrder, {
+          syncAuth: !contextMetaEquals(meta, authHierarchy.meta)
+            || !contextOrderEquals(nextOrder, authHierarchy.order)
+            || !contextMetaEquals(meta, localMeta)
+            || !contextOrderEquals(order, localOrder),
+        })
+        setActiveContextId(prev => {
+          const resolved = resolveActiveLeafContext(ctxs, prev || ctxs[0]?.id || '')
+          const nextId = resolved?.id || ctxs[0]?.id || ''
+          if (nextId) localStorage.setItem('gagyebu-active-context', nextId)
+          return nextId
+        })
+      }
+      setLoaded(true)
+    })()
+
+    return () => {
+      cancelled = true
+    }
   }, [userId])
 
   useEffect(() => {
@@ -270,40 +523,62 @@ export function useSettings() {
     if (!userId) return
     let sortOrder = 0
     setContexts(prev => {
-      sortOrder = prev.length
-      const next = [...prev, { ...ctx, sortOrder }]
-      if (prev.length === 0) {
+      const siblings = getContextChildren(ctx.parentId, prev)
+      sortOrder = siblings.length
+      const next = orderContexts([...prev, { ...ctx, sortOrder }], mergeOrderedContextIds(prev, prev.map(context => context.id)))
+      if (canHoldEntries(ctx) && (prev.length === 0 || !resolveActiveLeafContext(prev, activeContextId))) {
         setActiveContextId(ctx.id)
         localStorage.setItem('gagyebu-active-context', ctx.id)
       }
       contextsRef.current = next
-      writeStoredContextOrder(userId, next.map(context => context.id))
+      const nextOrder = next.map(context => context.id)
+      writeStoredContextOrder(userId, nextOrder)
+      contextMetaRef.current = persistContextMeta(userId, ctx, contextMetaRef.current)
       return next
     })
     const payload = {
       id: ctx.id, user_id: userId, name: ctx.name, currency: ctx.currency,
       home_currency: ctx.homeCurrency, start_date: ctx.startDate,
       sort_order: sortOrder,
+      parent_id: ctx.parentId || null,
+      is_group: Boolean(ctx.isGroup),
+      icon: ctx.icon || null,
     }
     const { error } = await supabase.from('contexts').insert(payload)
-    if (isMissingContextSortOrderColumn(error)) {
+    if (isMissingContextHierarchyColumn(error) || isMissingContextSortOrderColumn(error)) {
       await supabase.from('contexts').insert({
         id: ctx.id, user_id: userId, name: ctx.name, currency: ctx.currency,
         home_currency: ctx.homeCurrency, start_date: ctx.startDate,
       })
+      contextMetaRef.current = persistContextMeta(userId, ctx, contextMetaRef.current)
     }
-  }, [userId])
+  }, [activeContextId, userId])
 
   const removeContext = useCallback(async (id: string) => {
-    if (!userId) return
+    if (!userId) return false
+    const target = contextsRef.current.find(context => context.id === id)
+    if (!target) return false
+    if (getContextChildren(id, contextsRef.current).length > 0) return false
+
+    let nextActiveId = activeContextId
     setContexts(prev => {
-      const next = prev.filter(c => c.id !== id)
+      const next = orderContexts(prev.filter(c => c.id !== id), readStoredContextOrder(userId).filter(storedId => storedId !== id))
       contextsRef.current = next
-      writeStoredContextOrder(userId, next.map(context => context.id))
+      const meta = { ...contextMetaRef.current }
+      delete meta[id]
+      contextMetaRef.current = meta
+      persistLocalContextHierarchy(userId, meta, next.map(context => context.id))
+      if (activeContextId === id) {
+        nextActiveId = resolveActiveLeafContext(next, '')?.id || next[0]?.id || ''
+        setActiveContextId(nextActiveId)
+        if (nextActiveId) localStorage.setItem('gagyebu-active-context', nextActiveId)
+        else localStorage.removeItem('gagyebu-active-context')
+      }
       return next
     })
     await supabase.from('contexts').delete().eq('id', id).eq('user_id', userId)
-  }, [userId])
+    return true
+  }, [activeContextId, userId])
 
   const renameContext = useCallback(async (id: string, name: string) => {
     if (!userId) return
@@ -318,14 +593,63 @@ export function useSettings() {
   const updateContext = useCallback(async (ctx: Context) => {
     if (!userId) return
     setContexts(prev => {
-      const next = prev.map(c => c.id === ctx.id ? ctx : c)
+      const next = orderContexts(prev.map(c => c.id === ctx.id ? ctx : c), readStoredContextOrder(userId))
       contextsRef.current = next
+      contextMetaRef.current = persistContextMeta(userId, ctx, contextMetaRef.current)
       return next
     })
-    await supabase.from('contexts').update({
-      name: ctx.name, currency: ctx.currency,
-      home_currency: ctx.homeCurrency, start_date: ctx.startDate,
-    }).eq('id', ctx.id).eq('user_id', userId)
+    try {
+      const result = await persistContextRow(userId, ctx)
+      if (!result.usedHierarchyColumns) {
+        contextMetaRef.current = persistContextMeta(userId, ctx, contextMetaRef.current)
+      }
+    } catch (error) {
+      console.error('Failed to persist context', error)
+      contextMetaRef.current = persistContextMeta(userId, ctx, contextMetaRef.current)
+    }
+  }, [userId])
+
+  const moveContext = useCallback(async (draggedId: string, target: ContextMoveTarget) => {
+    if (!userId) return
+    const current = contextsRef.current
+    const dragged = current.find(context => context.id === draggedId)
+    if (!dragged) return
+    const next = applyContextMove(current, draggedId, target)
+    if (next === current || next.length === 0) return
+
+    const moved = next.find(context => context.id === draggedId)
+    if (!moved) return
+
+    setContexts(() => {
+      contextsRef.current = next
+      const nextMeta = persistContextMeta(userId, moved, contextMetaRef.current)
+      contextMetaRef.current = nextMeta
+      persistLocalContextHierarchy(userId, nextMeta, next.map(context => context.id))
+      return next
+    })
+
+    try {
+      const result = await persistContextRow(userId, moved)
+      if (!result.usedHierarchyColumns) {
+        contextMetaRef.current = persistContextMeta(userId, moved, contextMetaRef.current)
+      }
+    } catch (error) {
+      console.error('Failed to persist moved context', error)
+      contextMetaRef.current = persistContextMeta(userId, moved, contextMetaRef.current)
+    }
+
+    const orderedIds = next.map(context => context.id)
+    const first = await supabase.from('contexts')
+      .update({ sort_order: 0 })
+      .eq('id', orderedIds[0])
+      .eq('user_id', userId)
+    if (isMissingContextSortOrderColumn(first.error)) return
+    await Promise.all(orderedIds.slice(1).map((id, index) =>
+      supabase.from('contexts')
+        .update({ sort_order: index + 1 })
+        .eq('id', id)
+        .eq('user_id', userId),
+    ))
   }, [userId])
 
   const reorderContexts = useCallback(async (orderedIds: string[]) => {
@@ -335,23 +659,25 @@ export function useSettings() {
 
     setContexts(prev => {
       const byId = new Map(prev.map(context => [context.id, context]))
-      const next: Context[] = []
+      const orderedContexts: Context[] = []
       mergeOrderedContextIds(prev, nextIds).forEach(id => {
         const context = byId.get(id)
-        if (context) next.push({ ...context, sortOrder: next.length })
+        if (context) orderedContexts.push(context)
       })
+      const next = orderContexts(orderedContexts, nextIds).map((context, index) => ({ ...context, sortOrder: index }))
       contextsRef.current = next
       return next
     })
 
-    writeStoredContextOrder(userId, nextIds)
+    const depthFirstIds = flattenContextTreeIds(buildContextTree(contextsRef.current, nextIds))
+    persistLocalContextHierarchy(userId, contextMetaRef.current, depthFirstIds)
 
     const first = await supabase.from('contexts')
       .update({ sort_order: 0 })
-      .eq('id', nextIds[0])
+      .eq('id', depthFirstIds[0])
       .eq('user_id', userId)
     if (isMissingContextSortOrderColumn(first.error)) return
-    await Promise.all(nextIds.slice(1).map((id, index) =>
+    await Promise.all(depthFirstIds.slice(1).map((id, index) =>
       supabase.from('contexts')
         .update({ sort_order: index + 1 })
         .eq('id', id)
@@ -360,6 +686,8 @@ export function useSettings() {
   }, [userId])
 
   const switchContext = useCallback((id: string) => {
+    const target = contextsRef.current.find(context => context.id === id)
+    if (!target || !canHoldEntries(target)) return
     setActiveContextId(id)
     localStorage.setItem('gagyebu-active-context', id)
   }, [])
@@ -396,10 +724,10 @@ export function useSettings() {
     return amount
   }, [rates])
 
-  const activeContext = contexts.find(c => c.id === activeContextId) || contexts[0]
+  const activeContext = resolveActiveLeafContext(contexts, activeContextId) || contexts.find(c => canHoldEntries(c))
 
   return {
-    contexts, addContext, removeContext, renameContext, updateContext, reorderContexts,
+    contexts, addContext, removeContext, renameContext, updateContext, moveContext, reorderContexts,
     activeContext, activeContextId, switchContext,
     rates, updateRate, convert, loaded, ratesUpdated,
     rateSource, effectiveRateSource, rateFallback, setRateSource, cardFeePct, setCardFeePct,

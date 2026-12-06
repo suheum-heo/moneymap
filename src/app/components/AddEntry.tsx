@@ -1,9 +1,11 @@
 'use client'
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Entry,
   Context,
+  EntrySortOrder,
+  allocateTimeForNewEntry,
   getCurrencySymbol,
   CURRENCIES,
   formatAmount,
@@ -15,7 +17,10 @@ import {
 } from '../types'
 import { RecurringItem } from '../useRecurring'
 import { getContextPlaceSuggestions } from '../lib/placeSuggestions'
+import { addEntryCopiesToContexts, createCopyGroupId, getCopyTargetContexts } from '../lib/entryCopy'
+import { getContextImportLabel } from '../lib/contextTree'
 import VenueLocationFields from './VenueLocationFields'
+import ActualChargedFields from './ActualChargedFields'
 
 interface Props {
   onAdd: (e: Entry) => Promise<void> | void
@@ -23,9 +28,12 @@ interface Props {
   entries?: Entry[]
   defaultDate?: string | null
   activeContext?: Context
+  contexts?: Context[]
+  convert?: (amount: number, from: string, to: string) => number
   items: RecurringItem[]
   expenseCategories: string[]
   incomeCategories: string[]
+  sortOrder?: EntrySortOrder
 }
 
 function toDateStr(m: number, day: number, y: number) {
@@ -36,13 +44,12 @@ function daysInMonth(m: number, y: number) {
   return new Date(y, m + 1, 0).getDate()
 }
 
-export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, activeContext, items, expenseCategories, incomeCategories }: Props) {
+export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, activeContext, contexts = [], convert, items, expenseCategories, incomeCategories, sortOrder = 'newest' }: Props) {
   const { t, i18n } = useTranslation()
   const language = i18n.resolvedLanguage || i18n.language
   const contextCur = activeContext?.currency || 'USD'
   const homeCur = activeContext?.homeCurrency || contextCur
   const sym = getCurrencySymbol(contextCur)
-  const homeSym = getCurrencySymbol(homeCur)
 
   const saved = typeof window !== 'undefined' ? JSON.parse(sessionStorage.getItem('addentry-draft') || '{}') : {}
 
@@ -54,24 +61,35 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
   const [amount, setAmount] = useState(saved.amount || '')
   const [currency, setCurrency] = useState(contextCur)
   const [actualCharged, setActualCharged] = useState('')
+  const [actualChargedCurrency, setActualChargedCurrency] = useState(homeCur)
   const [summary, setSummary] = useState(saved.summary || '')
   const [venue, setVenue] = useState(saved.venue || '')
   const [location, setLocation] = useState(saved.location || '')
+  const [locationLocal, setLocationLocal] = useState(saved.locationLocal || '')
+  const [locationEn, setLocationEn] = useState(saved.locationEn || '')
   const [category, setCategory] = useState(saved.category || '')
   const [paymentMethod, setPaymentMethod] = useState(saved.paymentMethod || '')
   const [remarks, setRemarks] = useState(saved.remarks || '')
   const [error, setError] = useState('')
   const [isSaving, setIsSaving] = useState(false)
+  const savingRef = useRef(false)
   const [showRecurring, setShowRecurring] = useState(false)
   const [showCurrencyOverride, setShowCurrencyOverride] = useState(false)
+  const [alsoCopyEnabled, setAlsoCopyEnabled] = useState(false)
+  const [copyTargetIds, setCopyTargetIds] = useState<string[]>([])
   const contextRecurring = items.filter(i => i.context === activeContext?.id && i.type === entryType)
+  const copyTargets = useMemo(
+    () => getCopyTargetContexts(contexts, activeContext?.id),
+    [contexts, activeContext?.id],
+  )
 
   useEffect(() => {
+    if (savingRef.current || isSaving) return
     sessionStorage.setItem('addentry-draft', JSON.stringify({
-      entryType, amount, summary, venue, location, category, paymentMethod, remarks,
+      entryType, amount, summary, venue, location, locationLocal, locationEn, category, paymentMethod, remarks,
       month, day, year,
     }))
-  }, [entryType, amount, summary, venue, location, category, paymentMethod, remarks, month, day, year])
+  }, [entryType, amount, summary, venue, location, locationLocal, locationEn, category, paymentMethod, remarks, month, day, year, isSaving])
 
   const cats = entryType === 'expense' ? expenseCategories : incomeCategories
   const maxDay = daysInMonth(month, year)
@@ -79,8 +97,8 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
   const years = Array.from({ length: 80 }, (_, i) => 2020 + i)
   const monthLabels = getMonthLabels(language)
   const primaryAmountCurrency = showCurrencyOverride ? currency : contextCur
+  const showActualCharged = primaryAmountCurrency !== homeCur
   const primaryAmountProps = getAmountInputProps(primaryAmountCurrency)
-  const actualChargedProps = getAmountInputProps(homeCur)
   const placeholders = getEntryFormPlaceholders(language, contextCur, entryType)
 
   useEffect(() => {
@@ -88,12 +106,18 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
   }, [contextCur, showCurrencyOverride])
 
   useEffect(() => {
-    setAmount((prev: string) => normalizeAmountInputValue(prev, primaryAmountCurrency))
-  }, [primaryAmountCurrency])
+    if (!showActualCharged) {
+      setActualCharged('')
+      setActualChargedCurrency(homeCur)
+      return
+    }
+    // Default the charged currency to home unless the user overrode the entry currency.
+    if (!showCurrencyOverride) setActualChargedCurrency(homeCur)
+  }, [homeCur, showActualCharged, showCurrencyOverride])
 
   useEffect(() => {
-    setActualCharged((prev: string) => normalizeAmountInputValue(prev, homeCur))
-  }, [homeCur])
+    setAmount((prev: string) => normalizeAmountInputValue(prev, primaryAmountCurrency))
+  }, [primaryAmountCurrency])
 
   const placeSuggestions = useMemo(
     () => getContextPlaceSuggestions(entries, activeContext?.id, items),
@@ -115,53 +139,109 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
     setCurrency(r.currency)
     setShowCurrencyOverride(r.currency !== contextCur)
     setActualCharged('')
+    setActualChargedCurrency(homeCur)
     setVenue(r.venue || ''); setLocation(r.location || '')
+    setLocationLocal(''); setLocationEn('')
     setShowRecurring(false)
   }
 
+  useEffect(() => {
+    const valid = new Set(copyTargets.map(context => context.id))
+    setCopyTargetIds(prev => prev.filter(id => valid.has(id)))
+    if (copyTargets.length === 0) setAlsoCopyEnabled(false)
+  }, [copyTargets])
+
+  const toggleCopyTarget = (id: string) => {
+    setCopyTargetIds(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]))
+  }
+
   const handleSubmit = async () => {
-    if (isSaving) return
-    if (!amount || !summary.trim()) {
-      setError(t('amountSummaryRequired', { amountLabel: t('amount'), summaryLabel: t('summary') }))
+    if (savingRef.current || isSaving) return
+    if (!amount) {
+      setError(t('amountRequired', { amountLabel: t('amount') }))
       return
+    }
+    if (!summary.trim()) {
+      const proceed = window.confirm(t('summaryEmptyConfirm', { summaryLabel: t('summary') }))
+      if (!proceed) return
     }
     const parsed = parseCurrencyInput(amount, primaryAmountCurrency)
     if (isNaN(parsed) || parsed <= 0) { setError(t('invalidAmount')); return }
     if (!category) { setError(t('selectCategoryError')); return }
-    const parsedActual = actualCharged.trim() ? parseCurrencyInput(actualCharged.trim(), homeCur) : undefined
-    if (actualCharged.trim() && (parsedActual == null || isNaN(parsedActual) || parsedActual <= 0)) {
+    const parsedActual = showActualCharged && actualCharged.trim()
+      ? parseCurrencyInput(actualCharged.trim(), actualChargedCurrency)
+      : undefined
+    if (
+      showActualCharged
+      && actualCharged.trim()
+      && (parsedActual == null || isNaN(parsedActual) || parsedActual <= 0)
+    ) {
       setError(t('invalidAmount'))
       return
     }
+    if (alsoCopyEnabled && copyTargetIds.length === 0) {
+      setError(t('selectCopyContextsError'))
+      return
+    }
     setError('')
+    savingRef.current = true
     setIsSaving(true)
+    // Prevent a mid-save remount from restoring the filled draft and looking like a no-op.
+    sessionStorage.removeItem('addentry-draft')
 
+    const date = toDateStr(month, day, year)
+    const sameDayEntries = entries.filter(
+      entry => entry.date === date && entry.context === (activeContext?.id || ''),
+    )
+    const createdAt = new Date().toISOString()
+    const shouldCopy = alsoCopyEnabled && copyTargetIds.length > 0
+    const copyGroupId = shouldCopy ? createCopyGroupId() : undefined
     const entry: Entry = {
       id: Date.now().toString(),
       type: entryType,
-      date: toDateStr(month, day, year),
+      date,
+      time: allocateTimeForNewEntry(sameDayEntries, sortOrder),
       summary: summary.trim(),
       venue: venue.trim(),
       location: location.trim(),
+      locationLocal: locationLocal.trim() || undefined,
+      locationEn: locationEn.trim() || undefined,
       category,
       amount: parsed,
       paymentMethod: paymentMethod.trim(),
       remarks: remarks.trim(),
       currency: showCurrencyOverride ? currency : contextCur,
       context: activeContext?.id || '',
-      homeAmount: parsedActual,
+      createdAt,
+      homeAmount: showActualCharged ? parsedActual : undefined,
+      homeAmountCurrency: showActualCharged && parsedActual && actualChargedCurrency !== homeCur
+        ? actualChargedCurrency
+        : undefined,
+      copyGroupId,
     }
 
     try {
       await onAdd(entry)
-      setSummary(''); setAmount(''); setVenue(''); setLocation(''); setPaymentMethod(''); setRemarks('')
+      if (shouldCopy) {
+        await addEntryCopiesToContexts(
+          entry,
+          copyTargetIds,
+          [...entries, entry],
+          onAdd,
+          sortOrder,
+          copyGroupId,
+          { contexts, convert },
+        )
+      }
+      setSummary(''); setAmount(''); setVenue(''); setLocation(''); setLocationLocal(''); setLocationEn('')
+      setPaymentMethod(''); setRemarks('')
       setCurrency(contextCur); setShowCurrencyOverride(false); setActualCharged('')
+      setAlsoCopyEnabled(false); setCopyTargetIds([])
       onDone()
-      sessionStorage.removeItem('addentry-draft')
     } catch (err) {
       console.error('Failed to save entry', err)
       setError(t('saveEntryFailed'))
-    } finally {
+      savingRef.current = false
       setIsSaving(false)
     }
   }
@@ -231,7 +311,12 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
         <div>
           <div className="mb-2 flex items-center justify-between gap-3">
             <label className="app-kicker">{t('amount')} ({showCurrencyOverride ? currency : contextCur} {showCurrencyOverride ? getCurrencySymbol(currency) : sym})</label>
-            <button onClick={() => { setShowCurrencyOverride(v => !v); setCurrency(contextCur); setActualCharged('') }} className="text-xs font-medium text-[#3182f6] dark:text-sky-300">
+            <button onClick={() => {
+              setShowCurrencyOverride(v => !v)
+              setCurrency(contextCur)
+              setActualCharged('')
+              setActualChargedCurrency(homeCur)
+            }} className="text-xs font-medium text-[#3182f6] dark:text-sky-300">
               {showCurrencyOverride ? t('useDefaultCurrency') : t('differentCurrency')}
             </button>
           </div>
@@ -248,32 +333,23 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
           </div>
         </div>
 
-        {showCurrencyOverride && (
-          <div>
-            <div className="mb-2 flex items-center gap-1.5">
-              <label className="app-kicker">
-                {t('actualCharged')} ({homeCur} {homeSym})
-              </label>
-              <span className="text-xs text-slate-300 dark:text-zinc-600">{t('optional')}</span>
-            </div>
-            <input
-              type="text"
-              value={actualCharged}
-              onChange={e => setActualCharged(normalizeAmountInputValue(e.target.value, homeCur))}
-              placeholder={actualChargedProps.placeholder}
-              className={inputCls}
-              step={actualChargedProps.step}
-              inputMode={actualChargedProps.inputMode}
-              style={{ fontSize: '16px' }}
-            />
-            <p className="mt-1 text-xs text-slate-400">{t('actualChargedHint')}</p>
-          </div>
+        {showActualCharged && (
+          <ActualChargedFields
+            amount={actualCharged}
+            currency={actualChargedCurrency}
+            onAmountChange={setActualCharged}
+            onCurrencyChange={setActualChargedCurrency}
+            inputCls={inputCls}
+          />
         )}
 
         <div>
           <label className="app-kicker mb-2 block">{t('summary')}</label>
           <input type="text" value={summary} onChange={e => setSummary(e.target.value)}
             placeholder={placeholders.summary} className={inputCls} style={{ fontSize: '16px' }} />
+          {!summary.trim() && (
+            <p className="mt-1.5 text-xs text-slate-400">{t('summaryRecommended')}</p>
+          )}
         </div>
 
         {entryType === 'expense' && (
@@ -281,7 +357,13 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
             venue={venue}
             location={location}
             onVenueChange={setVenue}
-            onLocationChange={setLocation}
+            onLocationChange={(value, names) => {
+              setLocation(value)
+              if (names) {
+                setLocationLocal(names.locationLocal || '')
+                setLocationEn(names.locationEn || '')
+              }
+            }}
             placeholders={placeholders}
             inputCls={inputCls}
             venueListId="venue-list"
@@ -313,11 +395,62 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
 
         {error && <div className="text-xs text-rose-500">{error}</div>}
 
+        {copyTargets.length > 0 && (
+          <div className="app-panel-soft space-y-3 p-4">
+            <label className="flex cursor-pointer items-start gap-3">
+              <input
+                type="checkbox"
+                checked={alsoCopyEnabled}
+                onChange={e => {
+                  setAlsoCopyEnabled(e.target.checked)
+                  if (!e.target.checked) setCopyTargetIds([])
+                }}
+                className="mt-1 h-4 w-4 rounded border-slate-300 text-[#3182f6] focus:ring-[#3182f6]"
+              />
+              <span>
+                <span className="block text-sm font-medium text-slate-800 dark:text-zinc-100">{t('alsoAddToOtherContexts')}</span>
+                <span className="mt-0.5 block text-xs text-slate-400">{t('alsoAddToOtherContextsHint')}</span>
+              </span>
+            </label>
+            {alsoCopyEnabled && (
+              <div className="flex flex-col gap-2">
+                {copyTargets.map(context => {
+                  const checked = copyTargetIds.includes(context.id)
+                  return (
+                    <label
+                      key={context.id}
+                      className={`flex cursor-pointer items-center gap-3 rounded-[16px] border px-3 py-2.5 text-sm transition ${
+                        checked
+                          ? 'border-[#b9d4ff] bg-[#eef5ff] text-[#245ec6] dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200'
+                          : 'border-slate-200/80 bg-white/90 text-slate-700 dark:border-white/10 dark:bg-white/5 dark:text-zinc-300'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleCopyTarget(context.id)}
+                        className="h-4 w-4 rounded border-slate-300 text-[#3182f6] focus:ring-[#3182f6]"
+                      />
+                      <span className="min-w-0 flex-1 truncate">{getContextImportLabel(context, contexts)}</span>
+                      <span className="flex-shrink-0 text-xs opacity-60">{context.currency}</span>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         <button
+          type="button"
           onClick={handleSubmit}
           disabled={isSaving}
           className="app-button-primary mt-1 w-full disabled:cursor-not-allowed disabled:opacity-60">
-          {isSaving ? t('loading') : t('addEntry')}
+          {isSaving
+            ? t('loading')
+            : alsoCopyEnabled && copyTargetIds.length > 0
+              ? t('addEntryAndCopy', { count: copyTargetIds.length })
+              : t('addEntry')}
         </button>
 
         <datalist id="venue-list">{placeSuggestions.venues.map(v => <option key={v} value={v} />)}</datalist>

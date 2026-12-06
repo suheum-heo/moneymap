@@ -1,5 +1,5 @@
 'use client'
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Entry,
@@ -8,6 +8,7 @@ import {
   convertEntryAmount,
   formatAmount,
   formatEntryDate,
+  formatSecondsAsEntryTime,
   getCategoryBadgeStyle,
   getCategoryColor,
   getEntryCurrency,
@@ -16,17 +17,52 @@ import {
 import type { RecurringItem } from '../useRecurring'
 import EntryEditModal from './EntryEditModal'
 
+const ENTRIES_PAGE_SIZE = 20
+
+/** Compact page list: 1 … 4 5 6 … 20 */
+function getVisiblePageNumbers(current: number, total: number): Array<number | 'ellipsis'> {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
+
+  const pages = new Set<number>([1, total, current])
+  for (let delta = 1; delta <= 1; delta++) {
+    if (current - delta > 1) pages.add(current - delta)
+    if (current + delta < total) pages.add(current + delta)
+  }
+  // Keep a bit more context near the ends
+  if (current <= 3) {
+    pages.add(2)
+    pages.add(3)
+    pages.add(4)
+  }
+  if (current >= total - 2) {
+    pages.add(total - 1)
+    pages.add(total - 2)
+    pages.add(total - 3)
+  }
+
+  const sorted = Array.from(pages).filter(page => page >= 1 && page <= total).sort((a, b) => a - b)
+  const result: Array<number | 'ellipsis'> = []
+  sorted.forEach((page, index) => {
+    if (index > 0 && page - sorted[index - 1] > 1) result.push('ellipsis')
+    result.push(page)
+  })
+  return result
+}
+
 interface Props {
   entries: Entry[]
   items?: RecurringItem[]
   month: string
   onDelete: (id: string) => void
   onUpdate: (entry: Entry) => void
+  onAdd?: (entry: Entry) => Promise<void> | void
   initialTypeFilter?: string
   initialCategoryFilter?: string
+  initialDateScope?: 'month' | 'year' | 'all'
   sortOrder: EntrySortOrder
   onSortOrderChange: (sortOrder: EntrySortOrder) => void
   activeContext?: Context
+  contexts?: Context[]
   convert: (amount: number, from: string, to: string) => number
   expenseCategories: string[]
   incomeCategories: string[]
@@ -46,25 +82,50 @@ function getWeekRange() {
 
 function formatManualOrderTime(index: number, total: number, sortOrder: EntrySortOrder) {
   const orderedIndex = sortOrder === 'newest' ? total - index - 1 : index
-  const seconds = Math.max(0, Math.min(86399, orderedIndex))
-  const hours = Math.floor(seconds / 3600)
-  const minutes = Math.floor((seconds % 3600) / 60)
-  const secs = seconds % 60
-  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+  return formatSecondsAsEntryTime(orderedIndex)
 }
 
-export default function Entries({ entries, items = [], month, onDelete, onUpdate, initialTypeFilter = 'all', initialCategoryFilter = 'all', sortOrder, onSortOrderChange, activeContext, convert, expenseCategories, incomeCategories }: Props) {
+function formatManualOrderCreatedAt(index: number, total: number, sortOrder: EntrySortOrder, baseMs: number) {
+  // Newest sort shows highest createdAt first, so the top row gets the largest timestamp.
+  const orderedIndex = sortOrder === 'newest' ? total - index : index + 1
+  return new Date(baseMs + orderedIndex).toISOString()
+}
+
+export default function Entries({ entries, items = [], month, onDelete, onUpdate, onAdd, initialTypeFilter = 'all', initialCategoryFilter = 'all', initialDateScope = 'month', sortOrder, onSortOrderChange, activeContext, contexts = [], convert, expenseCategories, incomeCategories }: Props) {
   const { t, i18n } = useTranslation()
   const language = i18n.resolvedLanguage || i18n.language
   const [typeFilter, setTypeFilter] = useState(initialTypeFilter)
   const [catFilter, setCatFilter] = useState(initialCategoryFilter)
   const [search, setSearch] = useState('')
   const [weekOnly, setWeekOnly] = useState(false)
+  const [dateScope, setDateScope] = useState<'month' | 'year' | 'all'>(initialDateScope)
+  const [minAmount, setMinAmount] = useState('')
+  const [maxAmount, setMaxAmount] = useState('')
   const [editEntry, setEditEntry] = useState<Entry | null>(null)
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [reorderMode, setReorderMode] = useState(false)
   const [draggedId, setDraggedId] = useState<string | null>(null)
   const [dropTargetId, setDropTargetId] = useState<string | null>(null)
+  const [page, setPage] = useState(1)
+  const listTopRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    setTypeFilter(initialTypeFilter)
+  }, [initialTypeFilter])
+
+  useEffect(() => {
+    setCatFilter(initialCategoryFilter)
+  }, [initialCategoryFilter])
+
+  useEffect(() => {
+    setDateScope(initialDateScope)
+    if (initialDateScope !== 'month') {
+      setWeekOnly(false)
+      setReorderMode(false)
+      setDraggedId(null)
+      setDropTargetId(null)
+    }
+  }, [initialDateScope])
 
   const cur = activeContext?.currency || 'USD'
   const homeCur = activeContext?.homeCurrency || cur
@@ -72,18 +133,40 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
 
   const weekRange = useMemo(() => getWeekRange(), [])
 
+  const selectedYear = month.slice(0, 4)
+
+  const contextEntries = useMemo(() =>
+    entries.filter(e => e.context === activeContext?.id),
+    [entries, activeContext])
+
+  const scopedEntries = useMemo(() => {
+    if (dateScope === 'all') return contextEntries
+    if (dateScope === 'year') return contextEntries.filter(e => e.date.startsWith(selectedYear))
+    return contextEntries.filter(e => e.date.startsWith(month))
+  }, [contextEntries, dateScope, month, selectedYear])
+
+  // Keep same-day reorder helpers scoped to the currently selected month.
   const monthEntries = useMemo(() =>
-    entries.filter(e => e.date.startsWith(month) && e.context === activeContext?.id),
-    [entries, month, activeContext])
+    contextEntries.filter(e => e.date.startsWith(month)),
+    [contextEntries, month])
 
   const allCats = useMemo(() =>
-    [...new Set(monthEntries.map(e => e.category))].sort(), [monthEntries])
+    [...new Set(scopedEntries.map(e => e.category))].sort(), [scopedEntries])
+
+  const minAmountValue = minAmount.trim() === '' ? null : Number(minAmount)
+  const maxAmountValue = maxAmount.trim() === '' ? null : Number(maxAmount)
 
   const filtered = useMemo(() => {
-    let f = monthEntries
+    let f = scopedEntries
     if (typeFilter !== 'all') f = f.filter(e => e.type === typeFilter)
     if (catFilter !== 'all') f = f.filter(e => e.category === catFilter)
     if (weekOnly) f = f.filter(e => e.date >= weekRange.start && e.date <= weekRange.end)
+    if (minAmountValue != null && Number.isFinite(minAmountValue)) {
+      f = f.filter(e => convertEntryAmount(e, cur, homeCur, cur, convert) >= minAmountValue)
+    }
+    if (maxAmountValue != null && Number.isFinite(maxAmountValue)) {
+      f = f.filter(e => convertEntryAmount(e, cur, homeCur, cur, convert) <= maxAmountValue)
+    }
     if (search.trim()) {
       const q = search.toLowerCase()
       f = f.filter(e =>
@@ -91,11 +174,12 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
         (e.venue || '').toLowerCase().includes(q) ||
         (e.location || '').toLowerCase().includes(q) ||
         (e.paymentMethod || '').toLowerCase().includes(q) ||
-        (e.remarks || '').toLowerCase().includes(q)
+        (e.remarks || '').toLowerCase().includes(q) ||
+        e.category.toLowerCase().includes(q)
       )
     }
     return sortEntriesForDisplay(f, sortOrder)
-  }, [monthEntries, typeFilter, catFilter, search, weekOnly, weekRange, sortOrder])
+  }, [scopedEntries, typeFilter, catFilter, search, weekOnly, weekRange, sortOrder, minAmountValue, maxAmountValue, cur, homeCur, convert])
 
   const sameDateEntriesByDate = useMemo(() => {
     const groups = new Map<string, Entry[]>()
@@ -110,6 +194,48 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
     return groups
   }, [monthEntries, sortOrder])
 
+  // Reorder needs every same-day sibling visible, so skip paging while reordering.
+  const pageSize = reorderMode ? Math.max(filtered.length, 1) : ENTRIES_PAGE_SIZE
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const currentPage = Math.min(page, totalPages)
+  const pageStart = filtered.length === 0 ? 0 : (currentPage - 1) * pageSize
+  const pageEnd = Math.min(filtered.length, pageStart + pageSize)
+  const pagedEntries = useMemo(
+    () => filtered.slice(pageStart, pageEnd),
+    [filtered, pageStart, pageEnd],
+  )
+  const showPagination = !reorderMode && filtered.length > ENTRIES_PAGE_SIZE
+  const visiblePageNumbers = useMemo(
+    () => getVisiblePageNumbers(currentPage, totalPages),
+    [currentPage, totalPages],
+  )
+
+  useEffect(() => {
+    setPage(1)
+  }, [
+    typeFilter,
+    catFilter,
+    search,
+    weekOnly,
+    dateScope,
+    minAmount,
+    maxAmount,
+    month,
+    activeContext?.id,
+    sortOrder,
+    reorderMode,
+  ])
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages)
+  }, [page, totalPages])
+
+  const goToPage = (nextPage: number) => {
+    const clamped = Math.min(Math.max(1, nextPage), totalPages)
+    setPage(clamped)
+    listTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
   const openEdit = (e: Entry) => setEditEntry(e)
 
   const toggleReorderMode = () => {
@@ -119,10 +245,12 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
   }
 
   const saveSameDateOrder = (ordered: Entry[]) => {
+    const baseMs = Date.now()
     ordered.forEach((entry, index) => {
       const time = formatManualOrderTime(index, ordered.length, sortOrder)
-      if (entry.time === time) return
-      onUpdate({ ...entry, time })
+      const createdAt = formatManualOrderCreatedAt(index, ordered.length, sortOrder, baseMs)
+      if (entry.time === time && entry.createdAt === createdAt) return
+      onUpdate({ ...entry, time, createdAt })
     })
   }
 
@@ -164,7 +292,8 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
     const blob = new Blob([csv], { type: 'text/csv' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
-    a.href = url; a.download = `${activeContext?.name || 'entries'}-${month}${weekOnly ? '-week' : ''}.csv`; a.click()
+    const scopeLabel = dateScope === 'all' ? 'all' : dateScope === 'year' ? selectedYear : month
+    a.href = url; a.download = `${activeContext?.name || 'entries'}-${scopeLabel}${weekOnly ? '-week' : ''}.csv`; a.click()
     URL.revokeObjectURL(url)
   }
 
@@ -175,8 +304,37 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
       .reduce((s, e) => s + convertEntryAmount(e, cur, homeCur, cur, convert), 0)
   }, [filtered, weekOnly, cur, homeCur, convert])
 
-  const selCls = "app-select px-3 py-2.5 text-sm"
+  const filterTotals = useMemo(() => {
+    let expense = 0
+    let income = 0
+    for (const e of filtered) {
+      const amount = convertEntryAmount(e, cur, homeCur, cur, convert)
+      if (e.type === 'income') income += amount
+      else expense += amount
+    }
+    return { expense, income, net: income - expense, count: filtered.length }
+  }, [filtered, cur, homeCur, convert])
+
+  const scopeLabel = dateScope === 'all'
+    ? t('allTime')
+    : dateScope === 'year'
+      ? selectedYear
+      : month
+
   const inputCls = "app-input py-3 text-sm"
+  // Shared chip style so selects, amount fields, and action buttons match height/radius.
+  const chipBase =
+    'h-10 box-border rounded-full border border-slate-200/85 bg-white/95 text-xs font-medium leading-none text-slate-600 outline-none transition dark:border-white/10 dark:bg-white/5 dark:text-slate-300'
+  const selectChevron = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E")`
+  const chipSelectCls =
+    `${chipBase} appearance-none bg-[length:12px] bg-[position:right_12px_center] bg-no-repeat py-0 pl-3.5 pr-9`
+  const chipAmountCls =
+    `${chipBase} w-[10rem] min-w-[10rem] px-3.5 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none`
+  const chipBtnCls =
+    `${chipBase} inline-flex items-center justify-center gap-1.5 whitespace-nowrap px-3.5 hover:border-[#cfe0ff] hover:text-[#3578e5] dark:hover:border-sky-400/25 dark:hover:text-sky-300`
+  const chipBtnActiveCls =
+    'h-10 box-border inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-[#b9d4ff] bg-[#eef5ff] px-3.5 text-xs font-semibold leading-none text-[#245ec6] shadow-[0_12px_22px_-18px_rgba(49,130,246,0.35)] transition dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200'
+
   return (
     <div className="px-4 pb-6 space-y-3">
       <EntryEditModal
@@ -184,10 +342,14 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
         entries={entries}
         items={items}
         activeContext={activeContext}
+        contexts={contexts}
+        convert={convert}
         expenseCategories={expenseCategories}
         incomeCategories={incomeCategories}
+        sortOrder={sortOrder}
         onClose={() => setEditEntry(null)}
         onUpdate={onUpdate}
+        onAdd={onAdd}
       />
 
       <div className="app-panel p-4">
@@ -213,55 +375,140 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
         <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder={t('searchEntries')}
           className={`${inputCls} mb-3`} style={{fontSize:'16px'}} />
 
+        <div className="mb-3 inline-flex max-w-full flex-wrap rounded-full border border-slate-200/80 bg-slate-50/90 p-1 dark:border-white/10 dark:bg-slate-900/80">
+          {([
+            ['month', t('thisMonth')],
+            ['year', t('year')],
+            ['all', t('allTime')],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() => {
+                setDateScope(value)
+                if (value !== 'month') {
+                  setWeekOnly(false)
+                  setReorderMode(false)
+                  setDraggedId(null)
+                  setDropTargetId(null)
+                }
+              }}
+              className={`rounded-full px-3 py-1.5 text-xs font-medium transition-all ${dateScope === value
+                ? 'bg-white text-slate-900 shadow-[0_8px_18px_-14px_rgba(15,23,42,0.26)] dark:bg-slate-950 dark:text-zinc-100'
+                : 'text-slate-400 hover:text-slate-700 dark:text-slate-500 dark:hover:text-zinc-200'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         <div className="flex flex-wrap items-center gap-2">
-          <select value={typeFilter} onChange={e => setTypeFilter(e.target.value)} className={selCls}>
+          <select value={typeFilter} onChange={e => setTypeFilter(e.target.value)} className={chipSelectCls} style={{ backgroundImage: selectChevron }}>
             <option value="all">{t('allTypes')}</option>
             <option value="expense">{t('expenses')}</option>
             <option value="income">{t('income')}</option>
           </select>
-          <select value={catFilter} onChange={e => setCatFilter(e.target.value)} className={selCls}>
+          <select value={catFilter} onChange={e => setCatFilter(e.target.value)} className={chipSelectCls} style={{ backgroundImage: selectChevron }}>
             <option value="all">{t('allCategories')}</option>
             {allCats.map(c => <option key={c} value={c}>{c}</option>)}
           </select>
-          <button onClick={() => setWeekOnly(v => !v)}
-            className={weekOnly ? 'app-segment app-segment-active' : 'app-button-secondary'}>
-            {t('thisWeek')}
-          </button>
-          <div className="flex w-full items-center justify-end gap-2 sm:ml-auto sm:w-auto">
+          <input
+            type="number"
+            inputMode="decimal"
+            value={minAmount}
+            onChange={e => setMinAmount(e.target.value)}
+            placeholder={t('minAmount')}
+            className={chipAmountCls}
+            style={{ fontSize: '16px' }}
+          />
+          <span className="inline-flex h-10 items-center text-xs text-slate-400" aria-hidden="true">–</span>
+          <input
+            type="number"
+            inputMode="decimal"
+            value={maxAmount}
+            onChange={e => setMaxAmount(e.target.value)}
+            placeholder={t('maxAmount')}
+            className={chipAmountCls}
+            style={{ fontSize: '16px' }}
+          />
+          {dateScope === 'month' && (
             <button
               type="button"
-              onClick={toggleReorderMode}
-              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-3.5 py-2.5 text-xs font-semibold transition-all ${reorderMode
-                ? 'border-[#b9d4ff] bg-[#eef5ff] text-[#245ec6] shadow-[0_12px_22px_-18px_rgba(49,130,246,0.35)] dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200'
-                : 'border-slate-200/85 bg-white/90 text-slate-500 hover:border-[#cfe0ff] hover:text-[#3578e5] dark:border-white/10 dark:bg-white/5 dark:text-slate-400 dark:hover:border-sky-400/25 dark:hover:text-sky-300'}`}
+              onClick={() => setWeekOnly(v => !v)}
+              className={weekOnly ? chipBtnActiveCls : chipBtnCls}
             >
-              <span aria-hidden="true">↕</span>
-              <span>{reorderMode ? t('doneReordering') : t('reorderEntries')}</span>
+              {t('thisWeek')}
             </button>
-            <button onClick={exportCSV} className="app-button-secondary whitespace-nowrap px-4 py-2.5 text-xs">
+          )}
+          <div className="flex w-full items-center justify-end gap-2 sm:ml-auto sm:w-auto">
+            {dateScope === 'month' && (
+              <button
+                type="button"
+                onClick={toggleReorderMode}
+                className={reorderMode ? chipBtnActiveCls : chipBtnCls}
+              >
+                <span aria-hidden="true">↕</span>
+                <span>{reorderMode ? t('doneReordering') : t('reorderEntries')}</span>
+              </button>
+            )}
+            <button type="button" onClick={exportCSV} className={chipBtnCls}>
               {t('exportCSV')}
             </button>
           </div>
         </div>
       </div>
 
-      {weekOnly && weekTotal !== null && (
-        <div className="app-panel flex items-center justify-between gap-3 px-4 py-3">
-          <span className="app-accent text-xs font-medium">{t('thisWeek')} ({formatEntryDate(weekRange.start, language)} – {formatEntryDate(weekRange.end, language)})</span>
-          <span className="app-negative text-sm font-semibold">-{formatAmount(weekTotal, cur)}</span>
+      {(dateScope !== 'month' || weekOnly || minAmountValue != null || maxAmountValue != null || typeFilter !== 'all' || catFilter !== 'all' || search.trim()) && (
+        <div className="app-panel space-y-2 px-4 py-3">
+          <div className="flex items-center justify-between gap-3">
+            <span className="app-accent text-xs font-medium">
+              {weekOnly
+                ? `${t('thisWeek')} (${formatEntryDate(weekRange.start, language)} – ${formatEntryDate(weekRange.end, language)})`
+                : scopeLabel}
+            </span>
+            <span className="text-xs text-slate-400">{t('entriesInPeriod', { count: filterTotals.count })}</span>
+          </div>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="flex flex-wrap gap-4 text-xs">
+              <div>
+                <div className="text-slate-400">{t('expenses')}</div>
+                <div className="app-negative font-semibold">-{formatAmount(filterTotals.expense, cur)}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">{t('income')}</div>
+                <div className="font-semibold text-emerald-600 dark:text-emerald-400">+{formatAmount(filterTotals.income, cur)}</div>
+              </div>
+            </div>
+            <div className="text-right">
+              <div className="text-xs text-slate-400">{t('total')}</div>
+              <div className={`text-sm font-semibold ${filterTotals.net < 0 ? 'app-negative' : 'app-accent'}`}>
+                {(filterTotals.net < 0 ? '-' : '') + formatAmount(Math.abs(filterTotals.net), cur)}
+              </div>
+            </div>
+          </div>
+          {weekOnly && weekTotal !== null && (
+            <div className="text-xs text-slate-400">{t('thisWeek')}: <span className="app-negative font-medium">-{formatAmount(weekTotal, cur)}</span></div>
+          )}
         </div>
       )}
+
+      <div ref={listTopRef} />
 
       {filtered.length === 0 ? (
         <div className="app-panel py-12 text-center text-sm text-slate-400">{t('noEntriesFound')}</div>
       ) : (
         <div className="flex flex-col gap-3">
-          {filtered.map(e => {
+          {pagedEntries.map(e => {
             const entryCurrency = getEntryCurrency(e, cur, homeCur)
             const col = getCategoryColor(e.category, e.type)
             const badgeStyle = getCategoryBadgeStyle(e.category, e.type)
             const isIncome = e.type === 'income'
-            const converted = showConversion ? convertEntryAmount(e, cur, homeCur, homeCur, convert) : null
+            const convertedToContext = entryCurrency !== cur
+              ? convertEntryAmount(e, cur, homeCur, cur, convert)
+              : null
+            const convertedToHome = showConversion && entryCurrency !== homeCur
+              ? convertEntryAmount(e, cur, homeCur, homeCur, convert)
+              : null
             const sameDateEntries = sameDateEntriesByDate.get(e.date) || []
             const dateIndex = sameDateEntries.findIndex(item => item.id === e.id)
             const canReorder = sameDateEntries.length > 1
@@ -365,7 +612,12 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
                   <div className="text-sm font-semibold" style={{ color: col }}>
                     {isIncome ? '+' : '-'}{formatAmount(e.amount, entryCurrency)}
                   </div>
-                  {converted !== null && <div className="text-xs text-slate-400">≈{formatAmount(converted, homeCur)}</div>}
+                  {convertedToContext !== null && (
+                    <div className="text-xs text-slate-400">≈{formatAmount(convertedToContext, cur)}</div>
+                  )}
+                  {convertedToHome !== null && (
+                    <div className="text-xs text-slate-400">≈{formatAmount(convertedToHome, homeCur)}</div>
+                  )}
                   <div className="mt-1 flex gap-2">
                     <button onClick={() => openEdit(e)} className="app-accent text-xs font-medium transition-colors hover:text-[#255fcb] dark:hover:text-sky-200">{t('edit')}</button>
                     {confirmId === e.id ? (
@@ -381,6 +633,59 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
               </div>
             )
           })}
+
+          {showPagination && (
+            <div className="app-panel flex flex-col gap-3 px-4 py-3">
+              <div className="flex flex-col gap-1 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
+                <span>{t('entriesPageRange', { start: pageStart + 1, end: pageEnd, count: filtered.length })}</span>
+                <span>{t('entriesPage', { page: currentPage, total: totalPages })}</span>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-1.5 sm:justify-between">
+                <button
+                  type="button"
+                  onClick={() => goToPage(currentPage - 1)}
+                  disabled={currentPage <= 1}
+                  className={`${chipBtnCls} disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-slate-200/85 disabled:hover:text-slate-600 dark:disabled:hover:border-white/10 dark:disabled:hover:text-slate-300`}
+                >
+                  {t('entriesPagePrev')}
+                </button>
+                <div className="flex flex-wrap items-center justify-center gap-1">
+                  {visiblePageNumbers.map((item, index) => (
+                    item === 'ellipsis' ? (
+                      <span
+                        key={`ellipsis-${index}`}
+                        className="inline-flex h-10 min-w-8 items-center justify-center px-1 text-xs text-slate-400"
+                        aria-hidden="true"
+                      >
+                        …
+                      </span>
+                    ) : (
+                      <button
+                        key={item}
+                        type="button"
+                        onClick={() => goToPage(item)}
+                        aria-current={item === currentPage ? 'page' : undefined}
+                        aria-label={t('entriesPage', { page: item, total: totalPages })}
+                        className={item === currentPage
+                          ? 'inline-flex h-10 min-w-10 items-center justify-center rounded-full border border-[#b9d4ff] bg-[#eef5ff] px-3 text-xs font-semibold text-[#245ec6] shadow-[0_12px_22px_-18px_rgba(49,130,246,0.35)] dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200'
+                          : `${chipBtnCls} min-w-10 px-3`}
+                      >
+                        {item}
+                      </button>
+                    )
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => goToPage(currentPage + 1)}
+                  disabled={currentPage >= totalPages}
+                  className={`${chipBtnCls} disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-slate-200/85 disabled:hover:text-slate-600 dark:disabled:hover:border-white/10 dark:disabled:hover:text-slate-300`}
+                >
+                  {t('entriesPageNext')}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

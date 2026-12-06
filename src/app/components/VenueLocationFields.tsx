@@ -5,8 +5,11 @@ import { useTranslation } from 'react-i18next'
 import {
   containsGoogleMapsLink,
   findGoogleMapsUrlInText,
+  isStreetOnlyVenueName,
   parseGoogleMapsUrl,
   parseGoogleShareText,
+  normalizeGooglePlaceFields,
+  splitNameAndAddress,
   toGoogleLocationArea,
   type GooglePlaceInfo,
 } from '../lib/googlePlace'
@@ -19,13 +22,19 @@ import {
   type NaverPlaceInfo,
 } from '../lib/naverPlace'
 import {
+  koreanAreaToEnglish,
+  normalizeLocationNames,
+  type LocationNames,
+} from '../lib/locationBilingual'
+import {
   normalizePlaceSuggestionKey,
   type VenueLocationOption,
 } from '../lib/placeSuggestions'
 
 type PlaceInfo = NaverPlaceInfo | GooglePlaceInfo
 
-const CLIENT_CACHE_KEY = 'map-place-cache-v1'
+// Bump when place-lookup semantics change so stale wrong cities / street-as-venue are dropped.
+const CLIENT_CACHE_KEY = 'map-place-cache-v4'
 
 function readClientCache(placeId: string): PlaceInfo | null {
   if (!placeId) return null
@@ -64,14 +73,29 @@ function containsMapLink(text: string): boolean {
   return containsNaverMapLink(text) || containsGoogleMapsLink(text)
 }
 
+function extractMapsHrefFromHtml(html: string): string {
+  if (!html) return ''
+  const match = html.match(
+    /href=["'](https?:\/\/[^"']*(?:google\.com\/maps|maps\.app\.goo\.gl|maps\.google\.com|goo\.gl\/maps)[^"']*)["']/i,
+  )
+  return match?.[1] || ''
+}
+
 function getPasteText(event: React.ClipboardEvent<HTMLInputElement>) {
   const clipboard = event.clipboardData
-  return [
+  const html = clipboard.getData('text/html')
+  const candidates = [
     clipboard.getData('text/plain'),
     clipboard.getData('text'),
     clipboard.getData('URL'),
     clipboard.getData('text/uri-list'),
-  ].find(text => text.trim()) || ''
+    extractMapsHrefFromHtml(html),
+    html,
+  ]
+    .map(text => text.trim())
+    .filter(Boolean)
+
+  return candidates.find(text => containsMapLink(text)) || candidates[0] || ''
 }
 
 async function readSystemClipboardText() {
@@ -88,26 +112,47 @@ function shouldRetryMapPasteFromClipboard(value: string) {
   if (!trimmed) return false
   return /네이버\s*지도/i.test(trimmed)
     || /naver/i.test(trimmed)
+    || /google|maps\.app\.goo|goo\.gl|maps\.google/i.test(trimmed)
     || /^(서울|부산|대구|인천|광주|대전|울산|세종|제주|경기|강원|충북|충남|전북|전남|경북|경남|서울특별시|부산광역시|대구광역시|인천광역시|광주광역시|대전광역시|울산광역시|세종특별자치시|제주특별자치도|경기도|강원도|충청북도|충청남도|전라북도|전라남도|경상북도|경상남도)\s+\S+/.test(trimmed)
 }
 
 function canFillFromPastedText(text: string) {
   if (containsMapLink(text)) return true
-  const share = parseNaverShareText(text)
-  return Boolean(share?.name && share.address)
+  const naverShare = parseNaverShareText(text)
+  if (naverShare?.name && naverShare.address) return true
+  const googleShare = parseGoogleShareText(text)
+  if (googleShare?.name && googleShare.address) return true
+  return Boolean(splitNameAndAddress(text.trim()))
 }
 
 interface Props {
   venue: string
   location: string
   onVenueChange: (value: string) => void
-  onLocationChange: (value: string) => void
+  /** Second arg carries save-time bilingual labels from map lookup (cleared on manual edit). */
+  onLocationChange: (value: string, names?: LocationNames) => void
   placeholders: { venue: string; location: string }
   inputCls: string
   venueListId?: string
   locationListId?: string
   venueLocationOptions?: VenueLocationOption[]
   gridClassName?: string
+}
+
+function namesFromPlace(data: PlaceInfo, locationValue: string): LocationNames {
+  const fromApi = normalizeLocationNames({
+    locationLocal: data.locationLocal,
+    locationEn: data.locationEn,
+  })
+  if (fromApi.locationLocal || fromApi.locationEn) return fromApi
+
+  // Offline Naver share paste: still attach English via the static KR map.
+  const local = locationValue.trim()
+  const en = koreanAreaToEnglish(local)
+  return normalizeLocationNames({
+    locationLocal: local || undefined,
+    locationEn: en || undefined,
+  })
 }
 
 export default function VenueLocationFields({
@@ -140,10 +185,18 @@ export default function VenueLocationFields({
 
   const applyPlace = useCallback(
     (data: PlaceInfo) => {
-      if (data.name) onVenueChange(data.name)
-      if (data.location) onLocationChange(data.location)
+      const normalized = normalizeGooglePlaceFields(data)
+      if (normalized.name) {
+        onVenueChange(normalized.name)
+      } else if (normalized.location || normalized.address) {
+        // City/locality pins should not leave a zip label stuck in Venue.
+        onVenueChange('')
+      }
+      if (normalized.location) {
+        onLocationChange(normalized.location, namesFromPlace({ ...data, ...normalized }, normalized.location))
+      }
       triggerBoom()
-      writeClientCache(data)
+      writeClientCache({ ...data, ...normalized })
       setLookupError('')
     },
     [onLocationChange, onVenueChange, triggerBoom],
@@ -201,8 +254,20 @@ export default function VenueLocationFields({
       }
 
       // Optimistic fill from URL / share text while geocoding runs.
-      if (hint?.name || parsed.name) onVenueChange(hint?.name || parsed.name)
-      if (hint?.address) onLocationChange(toGoogleLocationArea(hint.address))
+      const optimistic = normalizeGooglePlaceFields({
+        name: hint?.name || parsed.name,
+        address: hint?.address || parsed.address,
+      })
+      const optimisticAddress = optimistic.address
+      // Locality/street-only labels belong in Location, not Venue.
+      if (optimistic.name && !isStreetOnlyVenueName(optimistic.name, optimisticAddress)) {
+        onVenueChange(optimistic.name)
+      } else if (!optimistic.name && (optimistic.location || optimisticAddress)) {
+        onVenueChange('')
+      }
+      if (optimistic.location) {
+        onLocationChange(optimistic.location, namesFromPlace(optimistic, optimistic.location))
+      }
 
       setLookingUp(true)
       setLookupError('')
@@ -211,23 +276,36 @@ export default function VenueLocationFields({
         const res = await fetch(`/api/google-place?url=${encodeURIComponent(url)}`)
         const data = await res.json()
         if (id !== requestId.current) return true
-        if (!res.ok || (!data?.name && !data?.location)) {
+        if (!res.ok || (!data?.name && !data?.location && !optimisticAddress)) {
           // Keep optimistic values if API fails but we already filled something.
-          if (!(hint?.name || parsed.name || hint?.address)) {
+          if (!(hint?.name || parsed.name || optimisticAddress)) {
             setLookupError(t('naverMapLookupFailed'))
           }
           return true
         }
+        const resolvedName = data.name || hint?.name || parsed.name || ''
         applyPlace({
-          name: data.name || hint?.name || parsed.name || '',
-          location: data.location || (hint?.address ? toGoogleLocationArea(hint.address) : ''),
-          address: data.address || hint?.address || '',
+          name: isStreetOnlyVenueName(resolvedName, data.address || optimisticAddress)
+            ? ''
+            : resolvedName,
+          location: data.location || (optimisticAddress ? toGoogleLocationArea(optimisticAddress) : ''),
+          address: data.address || optimisticAddress || '',
           placeId: data.placeId || cacheKey || '',
         })
         return true
       } catch {
-        if (id === requestId.current && !(hint?.name || parsed.name)) {
+        if (id === requestId.current && !(hint?.name || parsed.name || optimisticAddress)) {
           setLookupError(t('naverMapLookupFailed'))
+        }
+        // Keep optimistic address fill even if the network call fails.
+        if (optimisticAddress && id === requestId.current) {
+          const fallbackName = hint?.name || parsed.name || ''
+          applyPlace({
+            name: isStreetOnlyVenueName(fallbackName, optimisticAddress) ? '' : fallbackName,
+            location: toGoogleLocationArea(optimisticAddress),
+            address: optimisticAddress,
+            placeId: cacheKey || '',
+          })
         }
         return true
       } finally {
@@ -257,6 +335,57 @@ export default function VenueLocationFields({
         return true
       }
 
+      const googleShare = parseGoogleShareText(text)
+      if (googleShare && (googleShare.name || googleShare.address)) {
+        const hasMapsUrl = Boolean(googleShare.url && containsGoogleMapsLink(googleShare.url))
+        const weakVenue = isStreetOnlyVenueName(googleShare.name || '', googleShare.address)
+        // Don't paint the street number into Venue when a Maps URL can supply the real name
+        // (e.g. share card "370 8th Ave…" + maps.app.goo.gl/… → Radical Storage).
+        if (googleShare.address && (!weakVenue || !hasMapsUrl)) {
+          applyPlace({
+            name: weakVenue ? '' : (googleShare.name || ''),
+            address: googleShare.address,
+            location: toGoogleLocationArea(googleShare.address),
+            placeId: googleShare.url ? parseGoogleMapsUrl(googleShare.url).placeId || '' : '',
+          })
+        } else if (googleShare.address && hasMapsUrl) {
+          // Address-only + URL: fill location now, venue from lookup.
+          onLocationChange(toGoogleLocationArea(googleShare.address), namesFromPlace({
+            name: '',
+            location: toGoogleLocationArea(googleShare.address),
+            address: googleShare.address,
+            placeId: '',
+          }, toGoogleLocationArea(googleShare.address)))
+        } else if (googleShare.name && !weakVenue) {
+          onVenueChange(googleShare.name)
+        }
+
+        if (hasMapsUrl) {
+          void lookupGoogleByUrl(googleShare.url!, id, {
+            name: weakVenue ? undefined : googleShare.name,
+            address: googleShare.address,
+          })
+          return true
+        }
+
+        if (googleShare.address || (googleShare.name && !weakVenue)) {
+          setLookingUp(false)
+          return true
+        }
+      }
+
+      const embedded = splitNameAndAddress(text)
+      if (embedded && !containsMapLink(text)) {
+        applyPlace({
+          name: embedded.name,
+          address: embedded.address,
+          location: toGoogleLocationArea(embedded.address),
+          placeId: '',
+        })
+        setLookingUp(false)
+        return true
+      }
+
       if (!containsMapLink(text)) return false
 
       if (containsNaverMapLink(text)) {
@@ -268,23 +397,9 @@ export default function VenueLocationFields({
       }
 
       if (containsGoogleMapsLink(text)) {
-        const share = parseGoogleShareText(text)
-        const url = share?.url || findGoogleMapsUrlInText(text)
+        const url = googleShare?.url || findGoogleMapsUrlInText(text)
         if (!url) return false
-
-        if (share?.name && share.address) {
-          applyPlace({
-            name: share.name,
-            address: share.address,
-            location: toGoogleLocationArea(share.address),
-            placeId: parseGoogleMapsUrl(url).placeId || '',
-          })
-          // Still geocode in background if we only had a partial address — but share is enough.
-          setLookingUp(false)
-          return true
-        }
-
-        return lookupGoogleByUrl(url, id, { name: share?.name, address: share?.address })
+        return lookupGoogleByUrl(url, id, { name: googleShare?.name, address: googleShare?.address })
       }
 
       return false
@@ -325,18 +440,24 @@ export default function VenueLocationFields({
       const venueKey = normalizePlaceSuggestionKey(value)
       if (!venueKey) return
 
-      const matchingLocations = new Map<string, string>()
+      const matchingLocations = new Map<string, VenueLocationOption>()
       venueLocationOptions.forEach(option => {
         if (normalizePlaceSuggestionKey(option.venue) !== venueKey) return
         const nextLocation = option.location.trim()
         const locationKey = normalizePlaceSuggestionKey(nextLocation)
         if (!locationKey || matchingLocations.has(locationKey)) return
-        matchingLocations.set(locationKey, nextLocation)
+        matchingLocations.set(locationKey, option)
       })
 
       if (matchingLocations.size !== 1) return
-      const [nextLocation] = matchingLocations.values()
-      if (nextLocation !== location) onLocationChange(nextLocation)
+      const [option] = matchingLocations.values()
+      const nextLocation = option.location.trim()
+      if (nextLocation !== location) {
+        onLocationChange(nextLocation, normalizeLocationNames({
+          locationLocal: option.locationLocal,
+          locationEn: option.locationEn,
+        }))
+      }
     },
     [location, onLocationChange, venueLocationOptions],
   )
@@ -358,7 +479,8 @@ export default function VenueLocationFields({
   }
 
   const handleLocationChange = (value: string) => {
-    onLocationChange(value)
+    // Manual typing clears bilingual labels; map paste/lookup re-fills them.
+    onLocationChange(value, {})
     if (containsMapLink(value)) {
       void fillFromMapText(value)
       return
