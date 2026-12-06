@@ -24,10 +24,7 @@ export default function CategorySettings({
   removeCategory,
   importCategoriesFromContext,
 }: Props) {
-  const { t, i18n } = useTranslation()
-  const deliveryCategory = (i18n.resolvedLanguage || i18n.language).startsWith('ko')
-    ? '음식/음료 · 배달'
-    : 'Food/Drink · Delivery'
+  const { t } = useTranslation()
   const [newName, setNewName] = useState('')
   const [newType, setNewType] = useState<'expense' | 'income'>('expense')
   const [confirmId, setConfirmId] = useState<string | null>(null)
@@ -175,15 +172,6 @@ export default function CategorySettings({
       {/* Add new */}
       <div className="app-panel-soft flex flex-col gap-3 p-4">
         <div className="app-section-title">{t('addCategory')}</div>
-        {!expCats.some(category => /delivery|배달/i.test(category.name)) && (
-          <button
-            type="button"
-            onClick={() => { setNewType('expense'); setNewName(deliveryCategory) }}
-            className="app-button-secondary self-start text-xs"
-          >
-            + {deliveryCategory}
-          </button>
-        )}
         <div className="flex gap-2">
           <select value={newType} onChange={e => setNewType(e.target.value as 'expense' | 'income')}
             className="app-select flex-shrink-0 px-3 py-2.5 text-sm"
