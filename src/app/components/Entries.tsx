@@ -337,7 +337,7 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
     'h-10 box-border inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-[#b9d4ff] bg-[#eef5ff] px-3.5 text-xs font-semibold leading-none text-[#245ec6] shadow-[0_12px_22px_-18px_rgba(49,130,246,0.35)] transition dark:border-sky-400/25 dark:bg-sky-500/10 dark:text-sky-200'
 
   return (
-    <div className="px-4 pb-6 space-y-3">
+    <div className="px-4 pb-6 space-y-3 md:px-0">
       <EntryEditModal
         entry={editEntry}
         entries={entries}

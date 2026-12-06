@@ -338,8 +338,8 @@ function AppContent({ user }: { user: User }) {
         <div className="app-panel w-[268px] flex-shrink-0 overflow-y-auto">
           <Sidebar />
         </div>
-        <div className="flex-1 overflow-y-auto pr-1" onWheel={onWheel}>
-          <div className={`${tab === 'overview' ? 'max-w-[1600px]' : tab === 'calendar' ? 'max-w-6xl' : 'max-w-5xl'} mx-auto py-4`}>
+        <div className="min-w-0 flex-1 overflow-y-auto pr-1" onWheel={onWheel}>
+          <div className="mx-auto w-full max-w-[1600px] py-4">
             <div className="app-panel mb-5 px-5 py-5">
               <div className="app-kicker mb-2">{currentTabLabel}</div>
               <div className="flex items-end justify-between gap-6">
@@ -362,7 +362,7 @@ function AppContent({ user }: { user: User }) {
                 </div>
               </div>
             </div>
-            {renderTabContent()}
+            <div className={tab === 'add' ? 'max-w-3xl' : ''}>{renderTabContent()}</div>
           </div>
         </div>
       </div>

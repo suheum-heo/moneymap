@@ -254,7 +254,7 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
   const inputCls = "app-input py-3"
 
   return (
-    <div className="px-4 pb-8 space-y-4">
+    <div className="px-4 pb-8 space-y-4 md:px-0">
       <div className="app-panel p-4 sm:p-5">
         <div className="app-kicker mb-3">{t('add')}</div>
         <div className="flex gap-2">

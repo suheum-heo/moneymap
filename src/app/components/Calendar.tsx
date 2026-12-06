@@ -180,7 +180,7 @@ export default function Calendar({ entries, items = [], month, onUpdate, onDelet
   const miniSelCls = "app-select w-full px-3 py-2.5 text-sm"
 
   return (
-    <div className="px-4 pb-6 space-y-3">
+    <div className="px-4 pb-6 space-y-3 md:px-0">
       {editEntry && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/35 p-4 backdrop-blur-sm md:items-center" onClick={() => setEditEntry(null)}>
           <div className="app-panel w-full max-w-lg p-5" onClick={e => e.stopPropagation()}>

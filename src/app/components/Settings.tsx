@@ -638,7 +638,7 @@ export default function Settings({ userEmail, contexts, addContext, removeContex
   }
 
   return (
-    <div className="flex flex-col gap-3 px-4 pb-6">
+    <div className="flex flex-col gap-3 px-4 pb-6 md:px-0">
 
       {deleteAccountOpen && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/40 p-4 backdrop-blur-sm md:items-center" onClick={() => !deletingAccount && setDeleteAccountOpen(false)}>
@@ -757,8 +757,8 @@ export default function Settings({ userEmail, contexts, addContext, removeContex
       )}
 
 
-      {!activeSettingsSection && (
-        <div className="app-panel overflow-hidden p-0">
+      <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[280px_minmax(0,1fr)]">
+        <div className={`app-panel overflow-hidden p-0 ${activeSettingsSection ? 'hidden xl:block' : ''}`}>
           <div className="border-b border-slate-200/70 px-4 py-4 dark:border-white/10">
             <div className="text-lg font-semibold text-slate-900 dark:text-zinc-50">{t('settings')}</div>
             <p className="mt-1 text-xs text-slate-400">{t('settingsHubHint')}</p>
@@ -786,8 +786,7 @@ export default function Settings({ userEmail, contexts, addContext, removeContex
             ))}
           </div>
         </div>
-      )}
-
+      <div className="min-w-0 w-full max-w-4xl space-y-3">
       {activeSettingsSection && (
         <div className="mb-1 flex items-center gap-2">
           <button
@@ -1437,6 +1436,8 @@ export default function Settings({ userEmail, contexts, addContext, removeContex
         </>
       )}
 
+      </div>
+      </div>
     </div>
   )
 }

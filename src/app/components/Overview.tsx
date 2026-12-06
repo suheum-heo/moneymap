@@ -563,7 +563,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
     : ''
 
   return (
-    <div className="overflow-x-hidden px-4 pb-6">
+    <div className="overflow-x-hidden px-4 pb-6 md:px-0">
       <EntryEditModal
         entry={editEntry}
         entries={entries}
