@@ -5,6 +5,7 @@ const resources = {
   en: {
     translation: {
       appName: 'MoneyMap',
+      delivery: 'Delivery',
       overview: 'Overview',
       entries: 'Entries',
       calendar: 'Calendar',
@@ -276,6 +277,7 @@ const resources = {
   },
   ko: {
     translation: {
+      delivery: '배달',
       appName: 'MoneyMap',
       overview: '개요',
       entries: '내역',

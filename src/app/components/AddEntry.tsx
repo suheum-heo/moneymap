@@ -20,6 +20,8 @@ import { getContextPlaceSuggestions } from '../lib/placeSuggestions'
 import { addEntryCopiesToContexts, createCopyGroupId, getCopyTargetContexts } from '../lib/entryCopy'
 import { getContextImportLabel } from '../lib/contextTree'
 import VenueLocationFields from './VenueLocationFields'
+import DeliveryToggle from './DeliveryToggle'
+import { isFoodCategory } from '../types'
 import ActualChargedFields from './ActualChargedFields'
 
 interface Props {
@@ -70,6 +72,7 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
   const [category, setCategory] = useState(saved.category || '')
   const [paymentMethod, setPaymentMethod] = useState(saved.paymentMethod || '')
   const [remarks, setRemarks] = useState(saved.remarks || '')
+  const [delivery, setDelivery] = useState(saved.delivery === true)
   const [error, setError] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const savingRef = useRef(false)
@@ -86,10 +89,10 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
   useEffect(() => {
     if (savingRef.current || isSaving) return
     sessionStorage.setItem('addentry-draft', JSON.stringify({
-      entryType, amount, summary, venue, location, locationLocal, locationEn, category, paymentMethod, remarks,
+      entryType, amount, summary, venue, location, locationLocal, locationEn, category, paymentMethod, remarks, delivery,
       month, day, year,
     }))
-  }, [entryType, amount, summary, venue, location, locationLocal, locationEn, category, paymentMethod, remarks, month, day, year, isSaving])
+  }, [entryType, amount, summary, venue, location, locationLocal, locationEn, category, paymentMethod, remarks, delivery, month, day, year, isSaving])
 
   const cats = entryType === 'expense' ? expenseCategories : incomeCategories
   const maxDay = daysInMonth(month, year)
@@ -207,6 +210,7 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
       locationLocal: locationLocal.trim() || undefined,
       locationEn: locationEn.trim() || undefined,
       category,
+      delivery: entryType === 'expense' && isFoodCategory(category) && delivery,
       amount: parsed,
       paymentMethod: paymentMethod.trim(),
       remarks: remarks.trim(),
@@ -388,6 +392,7 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
         </div>
 
         <div>
+          <DeliveryToggle category={entryType === 'expense' ? category : ''} checked={delivery} onChange={setDelivery} />
           <label className="app-kicker mb-2 block">{t('remarks')}</label>
           <input type="text" value={remarks} onChange={e => setRemarks(e.target.value)}
             placeholder={placeholders.remarks} className={inputCls} style={{ fontSize: '16px' }} />

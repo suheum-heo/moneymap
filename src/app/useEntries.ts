@@ -46,12 +46,14 @@ function decodeEntryPayment(
   let encodedCopyGroupId = ''
   let encodedLocationLocal = ''
   let encodedLocationEn = ''
+  let delivery = false
 
   if (match?.[1] && match.index != null) {
     cleanRemarks = remarks.slice(0, match.index).trimEnd()
     try {
       const parsed = JSON.parse(match[1]) as {
         paymentMethod?: unknown
+        delivery?: unknown
         time?: unknown
         homeAmountCurrency?: unknown
         copyGroupId?: unknown
@@ -59,6 +61,7 @@ function decodeEntryPayment(
         locationEn?: unknown
       }
       encodedPaymentMethod = typeof parsed.paymentMethod === 'string' ? parsed.paymentMethod : ''
+      delivery = parsed.delivery === true
       encodedTime = typeof parsed.time === 'string' ? parsed.time : ''
       encodedHomeAmountCurrency = typeof parsed.homeAmountCurrency === 'string' ? parsed.homeAmountCurrency : ''
       encodedCopyGroupId = typeof parsed.copyGroupId === 'string' ? parsed.copyGroupId : ''
@@ -76,6 +79,7 @@ function decodeEntryPayment(
 
   return {
     remarks: cleanRemarks,
+    delivery,
     paymentMethod: typeof rawPaymentMethod === 'string' ? rawPaymentMethod : encodedPaymentMethod,
     time: typeof rawTime === 'string' && rawTime.trim() ? rawTime : encodedTime,
     homeAmountCurrency: typeof rawHomeAmountCurrency === 'string' && rawHomeAmountCurrency.trim()
@@ -95,6 +99,7 @@ function encodeEntryRemarks(
   copyGroupId = '',
   locationLocal = '',
   locationEn = '',
+  delivery = false,
 ) {
   const decoded = decodeEntryPayment(remarks, '')
   const cleanRemarks = decoded.remarks.trim()
@@ -112,10 +117,12 @@ function encodeEntryRemarks(
     && !cleanCopyGroupId
     && !cleanLocationLocal
     && !cleanLocationEn
+    && !delivery
   ) {
     return cleanRemarks
   }
   const metadata = JSON.stringify({
+    ...(delivery ? { delivery: true } : {}),
     ...(cleanPaymentMethod ? { paymentMethod: cleanPaymentMethod } : {}),
     ...(cleanTime ? { time: cleanTime } : {}),
     ...(cleanHomeAmountCurrency ? { homeAmountCurrency: cleanHomeAmountCurrency } : {}),
@@ -167,7 +174,7 @@ function buildEntryRemarksPayload(
 ) {
   const needsMetaFallback = !includePaymentMethodColumn || !includeTimeColumn || !includeHomeAmountCurrencyColumn
   // Always persist copyGroupId + bilingual location in remarks meta — no dedicated columns.
-  if (!needsMetaFallback && !entry.copyGroupId && !entry.locationLocal && !entry.locationEn) {
+  if (!needsMetaFallback && !entry.copyGroupId && !entry.locationLocal && !entry.locationEn && !entry.delivery) {
     return entry.remarks
   }
   return encodeEntryRemarks(
@@ -178,6 +185,7 @@ function buildEntryRemarksPayload(
     entry.copyGroupId || '',
     entry.locationLocal || '',
     entry.locationEn || '',
+    entry.delivery === true,
   )
 }
 
@@ -274,6 +282,7 @@ export function useEntries(options: UseEntriesOptions = {}) {
             venue: r.venue || '', location, category: r.category,
             amount: coerceAmount(r.amount), remarks: decoded.remarks,
             paymentMethod: decoded.paymentMethod,
+            delivery: decoded.delivery,
             currency: normalizeCurrencyCode(r.currency || 'USD'),
             context: r.context,
             createdAt: typeof r.created_at === 'string' ? r.created_at : undefined,

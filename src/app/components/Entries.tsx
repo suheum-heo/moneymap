@@ -159,7 +159,8 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
   const filtered = useMemo(() => {
     let f = scopedEntries
     if (typeFilter !== 'all') f = f.filter(e => e.type === typeFilter)
-    if (catFilter !== 'all') f = f.filter(e => e.category === catFilter)
+    if (catFilter === '__delivery__') f = f.filter(e => e.delivery === true && e.type === 'expense')
+    else if (catFilter !== 'all') f = f.filter(e => e.category === catFilter)
     if (weekOnly) f = f.filter(e => e.date >= weekRange.start && e.date <= weekRange.end)
     if (minAmountValue != null && Number.isFinite(minAmountValue)) {
       f = f.filter(e => convertEntryAmount(e, cur, homeCur, cur, convert) >= minAmountValue)
@@ -410,6 +411,7 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
           </select>
           <select value={catFilter} onChange={e => setCatFilter(e.target.value)} className={chipSelectCls} style={{ backgroundImage: selectChevron }}>
             <option value="all">{t('allCategories')}</option>
+            <option value="__delivery__">{t('delivery', { defaultValue: 'Delivery' })}</option>
             {allCats.map(c => <option key={c} value={c}>{c}</option>)}
           </select>
           <input
@@ -605,6 +607,7 @@ export default function Entries({ entries, items = [], month, onDelete, onUpdate
                   </div>
                   {e.venue && <div className="mt-1 truncate text-xs text-slate-400">{e.venue}{e.location ? ` · ${e.location}` : ''}</div>}
                   {e.paymentMethod && <div className="text-xs text-slate-400 truncate">{e.paymentMethod}</div>}
+                  {e.delivery && <div className="text-xs text-slate-500">{t('delivery', { defaultValue: 'Delivery' })}</div>}
                   {e.remarks && <div className="text-xs text-slate-400 truncate">{e.remarks}</div>}
                   <span className="mt-2 inline-flex rounded-full px-2.5 py-1 text-xs font-medium" style={badgeStyle}>{e.category}</span>
                 </div>

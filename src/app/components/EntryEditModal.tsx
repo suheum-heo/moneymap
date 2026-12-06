@@ -1,4 +1,6 @@
 'use client'
+import DeliveryToggle from './DeliveryToggle'
+import { isFoodCategory } from '../types'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -68,6 +70,7 @@ export default function EntryEditModal({
   const [editLocationLocal, setEditLocationLocal] = useState('')
   const [editLocationEn, setEditLocationEn] = useState('')
   const [editCategory, setEditCategory] = useState('')
+  const [delivery, setDelivery] = useState(false)
   const [editPaymentMethod, setEditPaymentMethod] = useState('')
   const [editRemarks, setEditRemarks] = useState('')
   const [editType, setEditType] = useState<'expense' | 'income'>('expense')
@@ -108,6 +111,7 @@ export default function EntryEditModal({
     setEditCategory(entry.category)
     setEditPaymentMethod(entry.paymentMethod || '')
     setEditRemarks(entry.remarks || '')
+    setDelivery(entry.delivery === true)
     setEditType(entry.type)
     setEditActualCharged(entry.homeAmount == null ? '' : entry.homeAmount.toString())
     setEditActualChargedCurrency(getEntryHomeAmountCurrency(entry, homeCur) || homeCur)
@@ -165,6 +169,7 @@ export default function EntryEditModal({
       locationLocal: editLocationLocal.trim() || undefined,
       locationEn: editLocationEn.trim() || undefined,
       category: editCategory,
+      delivery: editType === 'expense' && isFoodCategory(editCategory) && delivery,
       paymentMethod: editPaymentMethod.trim(),
       remarks: editRemarks.trim(),
       homeAmount: canEditActualCharged ? parsedActual : undefined,
@@ -338,6 +343,7 @@ export default function EntryEditModal({
           </div>
         </div>
         <div>
+          <DeliveryToggle category={editType === 'expense' ? editCategory : ''} checked={delivery} onChange={setDelivery} />
           <label className="app-kicker mb-2 block">{t('remarks')}</label>
           <input type="text" value={editRemarks} onChange={event => setEditRemarks(event.target.value)} placeholder={placeholders.remarks} className={inputCls} style={{ fontSize: '16px' }} />
         </div>

@@ -2,6 +2,10 @@
 export type EntryType = 'expense' | 'income'
 export type EntrySortOrder = 'newest' | 'oldest'
 
+export function isFoodCategory(name: string) {
+  return CATEGORY_CANONICAL_KEY_ALIASES[normalizeCategoryAliasName(name)] === 'food_drink'
+}
+
 export interface Entry {
   id: string
   type: EntryType
@@ -11,6 +15,7 @@ export interface Entry {
   venue: string
   location: string
   category: string
+  delivery?: boolean
   amount: number
   remarks: string
   paymentMethod: string
