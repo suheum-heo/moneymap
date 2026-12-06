@@ -6,6 +6,8 @@ const resources = {
     translation: {
       appName: 'MoneyMap',
       delivery: 'Delivery',
+      foodSpendingShare: '{{value}}% of food spending',
+      otherFoodDrink: 'Other food/drink',
       overview: 'Overview',
       entries: 'Entries',
       calendar: 'Calendar',
@@ -278,6 +280,8 @@ const resources = {
   ko: {
     translation: {
       delivery: '배달',
+      foodSpendingShare: '식비의 {{value}}%',
+      otherFoodDrink: '기타 음식/음료',
       appName: 'MoneyMap',
       overview: '개요',
       entries: '내역',

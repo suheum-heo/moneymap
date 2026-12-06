@@ -1,4 +1,5 @@
 'use client'
+import { isFoodCategory } from '../types'
 import { useMemo, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -800,6 +801,9 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                 const isWarning = budgetPct !== null && budgetPct >= 80 && budgetPct < 100
                 const isDanger = budgetPct !== null && budgetPct >= 100
                 const isExpanded = expandedCat === cat
+                const deliveryAmount = isFoodCategory(cat)
+                  ? overviewEntries.filter(e => e.type === 'expense' && e.category === cat && e.delivery).reduce((sum, e) => sum + toLocal(e), 0)
+                  : 0
                 const catEntriesForCat = isExpanded
                   ? sortEntriesForDisplay(
                     overviewEntries.filter(e => e.type === 'expense' && e.category === cat),
@@ -838,8 +842,24 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                       )}
                     </button>
 
+                    {deliveryAmount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('entries', 'expense', '__delivery__', overviewScope)}
+                        className="block w-full px-3 py-1 text-left text-xs text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-sky-300"
+                      >
+                        {t('delivery')} {formatAmount(deliveryAmount, cur)} · {t('foodSpendingShare', { value: ((deliveryAmount / amt) * 100).toFixed(0) })}
+                      </button>
+                    )}
+
                     {isExpanded && (
                       <div className="min-w-0 overflow-hidden rounded-[22px] border border-slate-200/75 bg-slate-50/75 px-3 py-3 dark:border-white/10 dark:bg-slate-950/50">
+                        {deliveryAmount > 0 && (
+                          <div className="mb-3 space-y-2 border-b border-slate-200/75 px-2 pb-3 text-xs dark:border-white/10">
+                            <div className="flex flex-wrap justify-between gap-2"><span>{t('delivery')}</span><span>{formatAmount(deliveryAmount, cur)}</span></div>
+                            <div className="flex flex-wrap justify-between gap-2"><span>{t('otherFoodDrink')}</span><span>{formatAmount(amt - deliveryAmount, cur)}</span></div>
+                          </div>
+                        )}
                         <div className="space-y-2">
                           {catEntriesForCat.map(e => {
                             const entryCurrency = getEntryCurrency(e, cur, homeCur)
