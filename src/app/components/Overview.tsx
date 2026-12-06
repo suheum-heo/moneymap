@@ -779,7 +779,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
       )}
 
       {overviewEntries.length > 0 && (
-        <div className="mt-5 grid gap-3 xl:grid-cols-[minmax(0,1.25fr)_minmax(300px,0.95fr)]">
+        <div className="mt-5 grid items-start gap-3 xl:grid-cols-[minmax(0,1.6fr)_minmax(300px,1fr)]">
           <div className="app-panel p-4 sm:p-5">
             <div className="mb-4 flex items-center justify-between gap-3">
               <div>
@@ -811,7 +811,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                   )
                   : []
                 return (
-                  <div key={cat} className="min-w-0 space-y-2">
+                  <div key={cat} className={`min-w-0 space-y-2 ${isExpanded ? 'sm:col-span-2' : ''}`}>
                     <button
                       onClick={() => setExpandedCat(isExpanded ? null : cat)}
                       className="app-list-row w-full min-w-0 text-left transition-transform sm:hover:-translate-y-0.5"
@@ -842,7 +842,7 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                       )}
                     </button>
 
-                    {deliveryAmount > 0 && (
+                    {isExpanded && deliveryAmount > 0 && (
                       <button
                         type="button"
                         onClick={() => onNavigate('entries', 'expense', '__delivery__', overviewScope)}
@@ -873,9 +873,9 @@ export default function Overview({ entries, items = [], month, onNavigate, onUpd
                                 <div className="h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: col }} />
                                 <div className="w-12 flex-shrink-0 text-xs text-slate-400">{formatEntryDate(e.date, language)}</div>
                                 <div className="min-w-0 flex-1">
-                                  <div className="truncate text-sm font-medium text-slate-800 dark:text-zinc-100">{e.summary}</div>
-                                  {e.venue && <div className="truncate text-xs text-slate-400">{e.venue}{e.location ? ` · ${formatLocationLabelForModeFromSource(e, language, locationNameMode)}` : ''}</div>}
-                                  {e.paymentMethod && <div className="truncate text-xs text-slate-400">{e.paymentMethod}</div>}
+                                  <div className="break-words text-sm font-medium text-slate-800 dark:text-zinc-100">{e.summary}</div>
+                                  {e.venue && <div className="break-words text-xs text-slate-400">{e.venue}{e.location ? ` · ${formatLocationLabelForModeFromSource(e, language, locationNameMode)}` : ''}</div>}
+                                  {e.paymentMethod && <div className="break-words text-xs text-slate-400">{e.paymentMethod}</div>}
                                 </div>
                                 <div className="min-w-0 flex-shrink-0 text-right">
                                   <div className="text-sm font-semibold" style={{ color: col }}>
