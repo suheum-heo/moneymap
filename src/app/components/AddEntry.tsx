@@ -383,6 +383,7 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
               <option value="">{t('selectCategory')}</option>
               {cats.map(c => <option key={c}>{c}</option>)}
             </select>
+            <DeliveryToggle category={entryType === 'expense' ? category : ''} checked={delivery} onChange={setDelivery} />
           </div>
           <div>
             <label className="app-kicker mb-2 block">{t('paymentMethod')}</label>
@@ -392,7 +393,6 @@ export default function AddEntry({ onAdd, onDone, entries = [], defaultDate, act
         </div>
 
         <div>
-          <DeliveryToggle category={entryType === 'expense' ? category : ''} checked={delivery} onChange={setDelivery} />
           <label className="app-kicker mb-2 block">{t('remarks')}</label>
           <input type="text" value={remarks} onChange={e => setRemarks(e.target.value)}
             placeholder={placeholders.remarks} className={inputCls} style={{ fontSize: '16px' }} />

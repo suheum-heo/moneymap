@@ -336,6 +336,7 @@ export default function EntryEditModal({
             <select value={editCategory} onChange={event => setEditCategory(event.target.value)} className={miniSelCls} style={{ fontSize: '16px' }}>
               {editCats.map(category => <option key={category}>{category}</option>)}
             </select>
+            <DeliveryToggle category={editType === 'expense' ? editCategory : ''} checked={delivery} onChange={setDelivery} />
           </div>
           <div>
             <label className="app-kicker mb-2 block">{t('paymentMethod')}</label>
@@ -343,7 +344,6 @@ export default function EntryEditModal({
           </div>
         </div>
         <div>
-          <DeliveryToggle category={editType === 'expense' ? editCategory : ''} checked={delivery} onChange={setDelivery} />
           <label className="app-kicker mb-2 block">{t('remarks')}</label>
           <input type="text" value={editRemarks} onChange={event => setEditRemarks(event.target.value)} placeholder={placeholders.remarks} className={inputCls} style={{ fontSize: '16px' }} />
         </div>
